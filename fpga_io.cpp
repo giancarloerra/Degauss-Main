@@ -523,7 +523,7 @@ int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 	if (menu_request)
 	{
 		app_restart(degauss_cold_boot && degauss_menu ? DEGAUSS_COLD_BOOT_MARKER :
-			(degauss_menu ? path : "menu.rbf"), xml);
+			(degauss_menu ? path : "menu.rbf"), NULL);
 	}
 	else
 	{

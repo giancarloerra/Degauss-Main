@@ -17,6 +17,9 @@ hook = source[hook_start:hook_end]
 binding_at = source.index('mgl->item[mgl->current].submenu = selentry;')
 binding_end = source.index('\n\n', binding_at)
 binding = source[source.rindex('int idx = 1;', hook_end, binding_end):binding_end]
+visibility_start = source.index('int h = 0, d = 0, inpage = !page;', hook_end)
+visibility_end = source.index('\n', source.index('if ((!h || mra_pending_target(p)) && inpage)', visibility_start))
+visibility = source[visibility_start:visibility_end]
 select_at = source.index('menusub = mgl->item[mgl->current].submenu;', binding_end)
 lookup_start = source.index('\t\t\t\twhile (1)', select_at)
 actions = source[source.index('\n\n', select_at):source.index('\t\t\t\tstatic char ext[256];', select_at)]
@@ -79,6 +82,21 @@ static uint32_t manual_submenu = -1, dip_submenu = -1, ra_submenu = -1;
 static bool select, ordinary_menu_command;
 static struct { int dip_num; } switches;
 static auto arcade_sw() { return &switches; }
+static void MenuWrite(int, const char *, int, int) {}
+static bool bind_visible_row(const char *raw, uint32_t selentry) {
+    int entry = 0, last_space = 0, menumask = 0;
+    const char *p = raw;
+    do {
+VISIBILITY
+        {
+            if (p[0] == 'F' || p[0] == 'S') {
+                bind_mgl_slot(p,d,selentry);
+                return true;
+            }
+        }
+    } while (false);
+    return false;
+}
 struct Transfer { char type; int index; };
 static Transfer selected_transfer() {
     char addon[32], *p;
@@ -143,8 +161,13 @@ int main() {
     page = 0; test_mask = 4; render_mgl_page();
     assert(page == 2 && mra_pending_target("SC3,IMG,Media;"));
     assert(!mra_pending_target("SC2,IMG,Other;") && !mra_pending_target("FC3,ROM,Other;"));
-    bind_mgl_slot("SC3,IMG,Media;", 0, 0);
+    // Feed the raw row through the real render visibility code and then the
+    // fork's binder. Calling the binder with a pre-stripped row misses this boundary.
+    assert(bind_visible_row(rows[3], 0));
     transfer_is('S', 3);
+    description.done = true;
+    assert(!bind_visible_row(rows[3], 0));
+    description.done = false;
     rows = {"Core", "", "S0,IMG,Different drive;"};
     description.item[0] = {'S', 3, 0};
     description.state = 2;
@@ -322,6 +345,7 @@ int main() {
 '''
 for marker, snippet in (
     ('PRODUCTION', production), ('PENDING_TARGET', pending), ('HOOK', hook), ('BINDING', binding),
+    ('VISIBILITY', visibility),
     ('MENU_ACTIONS', menu_actions), ('LOOKUP', lookup),
     ('FILE_INDEX', file_index), ('IMAGE_INDEX', image_index),
     ('REJECTION', rejection),

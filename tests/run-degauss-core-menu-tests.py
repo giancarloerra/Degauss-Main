@@ -172,12 +172,14 @@ int main(int argc, char **argv) {
     assert(fpga_load_rbf("Game.rbf", nullptr, "Game.mra") == 0);
     assert(restart_path == games + "/Game.rbf" && restart_xml == "Game.mra");
     assert(saves == 1 && saved == games + "/Game.rbf\nGame.mra\n");
-    assert(fpga_load_rbf("MENU.RBF", nullptr, nullptr) == 0 && restart_path == private_path && saves == 1);
+    assert(fpga_load_rbf("MENU.RBF", nullptr, "Game.mra") == 0 && restart_path == private_path && saves == 1);
+    assert(restart_xml.empty()); // A Menu restart is not an arcade launch.
     assert(fpga_load_rbf("missing.rbf", nullptr, nullptr) < 0 && saves == 1);
     assert(fpga_load_rbf((games + "/Game.rbf").c_str(), nullptr, nullptr) == 0);
     assert(saves == 2 && saved == games + "/Game.rbf\n\n");
     assert(!unlink(private_path.c_str()));
-    assert(fpga_load_rbf(nullptr, nullptr, nullptr) == 0 && restart_path == "menu.rbf" && saves == 2);
+    assert(fpga_load_rbf(nullptr, nullptr, "Game.mra") == 0 && restart_path == "menu.rbf" && saves == 2);
+    assert(restart_xml.empty());
     assert(uploads == 6);
 }
 '''
