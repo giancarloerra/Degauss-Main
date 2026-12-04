@@ -23,7 +23,7 @@ test "$shortcut_hook_line" -lt "$keyboard_map_line"
 test "$shortcut_hook_line" -lt "$keyrah_line"
 grep -B8 'degauss_shortcut_handle_keyboard_event' input.cpp | grep -q 'valid_keyboard_key(ev->code)'
 grep -B8 'degauss_shortcut_handle_keyboard_event' input.cpp | grep -q '!input\[dev\]\.force_joy'
-grep -q 'uint8_t  kbdmap\[256\]' input.cpp
+grep -q 'uint8_t  kbdmap\[256\]' joymapping.h
 
 # The Enter release that opened capture must reach Main's ordinary keyboard
 # path, otherwise the next Enter press remains latched and is ignored.
