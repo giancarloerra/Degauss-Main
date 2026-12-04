@@ -9,12 +9,17 @@ source = (root / 'menu.cpp').read_text()
 start = source.index('struct MglPage\n')
 end = source.index('\n}\n', source.index('static MglPage MglFilePage(', start)) + 3
 production = source[start:end]
+pending_at = source.index('static bool mra_pending_target(')
+pending = source[pending_at:source.index('\n}\n', pending_at) + 3]
 hook_start = source.index('\t\thdmask = spi_uio_cmd16(UIO_GET_OSDMASK, 0);')
 hook_end = source.index('\t\tuint32_t s_entry = 0;', hook_start)
 hook = source[hook_start:hook_end]
 binding_at = source.index('mgl->item[mgl->current].submenu = selentry;')
 binding_end = source.index('\n\n', binding_at)
 binding = source[source.rindex('int idx = 1;', hook_end, binding_end):binding_end]
+visibility_start = source.index('int h = 0, d = 0, inpage = !page;', hook_end)
+visibility_end = source.index('\n', source.index('if ((!h || mra_pending_target(p)) && inpage)', visibility_start))
+visibility = source[visibility_start:visibility_end]
 select_at = source.index('menusub = mgl->item[mgl->current].submenu;', binding_end)
 lookup_start = source.index('\t\t\t\twhile (1)', select_at)
 actions = source[source.index('\n\n', select_at):source.index('\t\t\t\tstatic char ext[256];', select_at)]
@@ -46,8 +51,11 @@ static uint32_t hdmask, test_mask;
 static const int UIO_GET_OSDMASK = 0;
 static char title[32];
 struct File { char type; int index; int submenu; };
-struct Mgl { bool done; int current; File item[2]; int state = 0; } description;
+struct Mgl { bool done; int current; File item[2]; int state = 0; int from_mra = 0; } description;
 static Mgl *mgl = &description;
+using mgl_struct = Mgl;
+static Mgl *mgl_get() { return mgl; }
+PENDING_TARGET
 static uint32_t spi_uio_cmd16(int, int) { return test_mask; }
 static void user_io_read_confstr() {}
 static bool mgl_enabled;
@@ -68,11 +76,27 @@ BINDING
 }
 static bool is_x86() { return false; }
 static bool is_pcxt() { return std::strcmp(rows[0], "PCXT") == 0; }
+static bool is_pcat286() { return std::strcmp(rows[0], "PCAT286") == 0; }
 static bool game_docs_manual_available() { return false; }
 static uint32_t manual_submenu = -1, dip_submenu = -1, ra_submenu = -1;
 static bool select, ordinary_menu_command;
 static struct { int dip_num; } switches;
 static auto arcade_sw() { return &switches; }
+static void MenuWrite(int, const char *, int, int) {}
+static bool bind_visible_row(const char *raw, uint32_t selentry) {
+    int entry = 0, last_space = 0, menumask = 0;
+    const char *p = raw;
+    do {
+VISIBILITY
+        {
+            if (p[0] == 'F' || p[0] == 'S') {
+                bind_mgl_slot(p,d,selentry);
+                return true;
+            }
+        }
+    } while (false);
+    return false;
+}
 struct Transfer { char type; int index; };
 static Transfer selected_transfer() {
     char addon[32], *p;
@@ -128,6 +152,28 @@ REJECTION
     return continued;
 }
 int main() {
+    // The same disk row is hidden from the menu and normal MGLs, but an MRA
+    // which explicitly requests it can load it even on a different page.
+    rows = {"Core", "", "P2,Drives;", "H2P2SC3,IMG,Media;"};
+    description = {false, 0, {{'S', 3, 0}, {}}, 0, 1};
+    assert(MglFilePage('S', 3, 0, 4, true).page == 2);
+    assert(MglFilePage('S', 3, 0, 4, false).page == 0);
+    page = 0; test_mask = 4; render_mgl_page();
+    assert(page == 2 && mra_pending_target("SC3,IMG,Media;"));
+    assert(!mra_pending_target("SC2,IMG,Other;") && !mra_pending_target("FC3,ROM,Other;"));
+    // Feed the raw row through the real render visibility code and then the
+    // fork's binder. Calling the binder with a pre-stripped row misses this boundary.
+    assert(bind_visible_row(rows[3], 0));
+    transfer_is('S', 3);
+    description.done = true;
+    assert(!bind_visible_row(rows[3], 0));
+    description.done = false;
+    rows = {"Core", "", "S0,IMG,Different drive;"};
+    description.item[0] = {'S', 3, 0};
+    description.state = 2;
+    render_mgl_page(); bind_mgl_slot(rows[2], 0, 0);
+    assert(description.item[0].submenu == -1 && consume_mgl_slot() == 0);
+    description = {}; page = 0;
     // Real PCXT layout: cartridge slots are on page 1 and only visible for PCjr.
     rows = {"PCXT", "", "S0,IMG,Floppy;", "hEP1FC5,JRC,Cartridge 1;",
         "hEP1FC6,JRC,Cartridge 2;", "hEP1,System & BIOS;", "S2,VHD,Hard disk;"};
@@ -298,7 +344,8 @@ int main() {
 }
 '''
 for marker, snippet in (
-    ('PRODUCTION', production), ('HOOK', hook), ('BINDING', binding),
+    ('PRODUCTION', production), ('PENDING_TARGET', pending), ('HOOK', hook), ('BINDING', binding),
+    ('VISIBILITY', visibility),
     ('MENU_ACTIONS', menu_actions), ('LOOKUP', lookup),
     ('FILE_INDEX', file_index), ('IMAGE_INDEX', image_index),
     ('REJECTION', rejection),
