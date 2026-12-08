@@ -439,6 +439,7 @@ int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 	OsdDisable();
 	static char path[1024];
 	int ret = 0;
+	if (!name) name = "menu.rbf";
 	const int degauss_cold_boot = !strcmp(name, DEGAUSS_COLD_BOOT_MARKER);
 	const int menu_request = degauss_cold_boot || !strcasecmp(name, "menu.rbf");
 	const int degauss_menu = menu_request && fpga_has_degauss_menu();
@@ -519,8 +520,24 @@ int fpga_load_rbf(const char *name, const char *cfg, const char *xml)
 	}
 	close(rbf);
 
-	app_restart(degauss_cold_boot && degauss_menu ? DEGAUSS_COLD_BOOT_MARKER :
-		(menu_request && !degauss_menu ? "menu.rbf" : path), xml);
+	if (menu_request)
+	{
+		app_restart(degauss_cold_boot && degauss_menu ? DEGAUSS_COLD_BOOT_MARKER :
+			(degauss_menu ? path : "menu.rbf"), NULL);
+	}
+	else
+	{
+		char* buf = (char *)malloc(1024 * 3);
+		if (buf)
+		{
+			sprintf(buf, "%s\n%s\n", path, xml ? xml : "");
+			FileSaveConfig("core.txt", buf, strlen(buf));
+			free(buf);
+		}
+
+		app_restart(path, xml);
+	}
+
 	return ret;
 }
 

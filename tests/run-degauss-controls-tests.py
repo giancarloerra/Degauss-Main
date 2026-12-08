@@ -38,8 +38,8 @@ negative_start = source.index("static bool degauss_controller_negative_axis(")
 negative = source[negative_start:source.index("\n}\n", negative_start) + 3]
 assert "degauss_controller_negative_axis(dev, ev.code, degauss_source_dev)" in source
 assert source.index("const int degauss_source_dev = i;") < source.index("// redirect further actions to left joycon in combined mode")
-config_threshold = "int treshold = (range * cfg.dpad_threshold) / 200;" in source
-fixed_threshold = "int treshold = range / 4;" in source
+config_threshold = "treshold = (range * cfg.dpad_threshold) / 200;" in source
+fixed_threshold = "treshold = range / 4;" in source
 assert config_threshold != fixed_threshold
 threshold_argument = "cfg.dpad_threshold" if config_threshold else "50"
 assert f"degauss_controller_prepare_capture_axes(instance, {threshold_argument}, error)" in source
@@ -400,16 +400,12 @@ with tempfile.TemporaryDirectory(prefix="degauss-control-snapshot-") as temporar
 alternate_start = source.index("static std::array<uint16_t, 4> degauss_controller_native_alternates(")
 native_start = source.index("static degauss_controls::Bindings degauss_controller_native(")
 native_function = source[alternate_start:source.index("\n}\n", native_start) + 3]
-definitions = "\n".join(line for line in (ROOT / "input.h").read_text().splitlines()
-                        if line.startswith("#define SYS_BTN_") or line.startswith("#define SYS_AXIS_")
-                        or line.startswith("#define SYS_MS_")
-                        or line.startswith("#define KEY_EMU "))
 native_harness = r'''
 #include <linux/input.h>
 #include "support/degauss/degauss_controls.h"
+#include "joymapping.h"
 #include <cassert>
-static constexpr int QUIRK_WHEEL = 1;
-static struct { uint32_t mmap[32]; int quirk; } input[1] = {};
+devInput input[NUMDEV] = {};
 '''
 native_cases = r'''
 int main() {
@@ -423,6 +419,11 @@ int main() {
     assert(primary[degauss_controls::LEFT] == KEY_EMU);
     assert(alternate[degauss_controls::LEFT] == KEY_EMU);
     assert(alternate[degauss_controls::UP] == KEY_EMU + 2);
+    input[0].mmap[SYS_AXIS_X] |= MAP_FLAG_INVERT;
+    alternate = degauss_controller_native_alternates(0);
+    assert(alternate[degauss_controls::LEFT] == KEY_EMU + 1);
+    assert(alternate[degauss_controls::RIGHT] == KEY_EMU);
+    input[0].mmap[SYS_AXIS_X] &= ~MAP_FLAG_INVERT;
     auto controls = degauss_controller_native_controls(0);
     assert((controls[degauss_controls::UP] == std::array<uint16_t, 3>{{300, 301, KEY_EMU + 2}}));
     input[0].mmap[SYS_BTN_L] = 310;
@@ -449,7 +450,7 @@ int main() {
 if sys.platform.startswith("linux"):
     with tempfile.TemporaryDirectory(prefix="degauss-control-native-copy-") as temporary:
         unit = Path(temporary) / "native.cpp"
-        unit.write_text(native_harness + definitions + '\n' + native_function + native_cases)
+        unit.write_text(native_harness + native_function + native_cases)
         binary = Path(temporary) / "native"
         subprocess.run(["c++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
                         "-fsanitize=address,undefined", str(unit), "-o", str(binary)], check=True)

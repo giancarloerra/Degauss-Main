@@ -116,3 +116,81 @@ with tempfile.TemporaryDirectory(prefix="degauss-core-menu-") as temporary:
         str(source), "-o", str(binary),
     ], check=True)
     subprocess.run([str(binary)], check=True)
+
+# Execute the real Menu/last-core routing, with files on separate temporary
+# storage roots. Only the physical FPGA upload and process restart are recorded.
+fpga = (ROOT / "fpga_io.cpp").read_text()
+loader = function(fpga, "int fpga_load_rbf(")
+loader_test = r'''
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#ifdef __APPLE__
+using __off64_t = off_t;
+#endif
+// ARM32 stat64 uses a long long size; several 64-bit hosts use long.
+// Forward the real filesystem call with the target type used by Main.
+struct target_stat64 { long long st_size; };
+static int target_fstat64(int fd, target_stat64 *out) {
+    struct stat st; int rc = fstat(fd, &st); if (!rc) out->st_size = st.st_size; return rc;
+}
+#define stat64 target_stat64
+#define fstat64 target_fstat64
+static std::string primary, games, private_path, restart_path, restart_xml, saved;
+static int uploads, saves;
+#define DEGAUSS_MENU_RBF private_path.c_str()
+#define DEGAUSS_COLD_BOOT_MARKER "test-cold-marker"
+static bool fpga_has_degauss_menu() { return access(DEGAUSS_MENU_RBF, R_OK) == 0; }
+static bool user_io_flush_images() { return true; }
+static void Info(const char *, int) {}
+static void OsdDisable() {}
+static const char *getStorageDir(int) { return primary.c_str(); }
+static const char *getRootDir() { return games.c_str(); }
+static void fpga_core_reset(int) {}
+static void make_env(const char *, const char *) { std::abort(); }
+static void do_bridge(int) {}
+#define reboot(x) std::abort()
+static int socfpga_load(void *, off_t) { ++uploads; return 0; }
+static int FileSaveConfig(const char *name, const char *data, int len) {
+    assert(!std::strcmp(name,"core.txt")); saved.assign(data, len); ++saves; return len;
+}
+static void app_restart(const char *p, const char *xml) { restart_path=p; restart_xml=xml ? xml : ""; }
+PRODUCTION_LOADER
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    primary = std::string(argv[1]) + "/primary"; games = std::string(argv[1]) + "/games";
+    private_path = primary + "/degauss/menu.rbf";
+    assert(fpga_load_rbf(nullptr, nullptr, nullptr) == 0 && restart_path == private_path);
+    assert(fpga_load_rbf(DEGAUSS_COLD_BOOT_MARKER, nullptr, nullptr) == 0 && restart_path == DEGAUSS_COLD_BOOT_MARKER);
+    assert(!saves);
+    assert(fpga_load_rbf("Game.rbf", nullptr, "Game.mra") == 0);
+    assert(restart_path == games + "/Game.rbf" && restart_xml == "Game.mra");
+    assert(saves == 1 && saved == games + "/Game.rbf\nGame.mra\n");
+    assert(fpga_load_rbf("MENU.RBF", nullptr, "Game.mra") == 0 && restart_path == private_path && saves == 1);
+    assert(restart_xml.empty()); // A Menu restart is not an arcade launch.
+    assert(fpga_load_rbf("missing.rbf", nullptr, nullptr) < 0 && saves == 1);
+    assert(fpga_load_rbf((games + "/Game.rbf").c_str(), nullptr, nullptr) == 0);
+    assert(saves == 2 && saved == games + "/Game.rbf\n\n");
+    assert(!unlink(private_path.c_str()));
+    assert(fpga_load_rbf(nullptr, nullptr, "Game.mra") == 0 && restart_path == "menu.rbf" && saves == 2);
+    assert(restart_xml.empty());
+    assert(uploads == 6);
+}
+'''
+with tempfile.TemporaryDirectory(prefix="degauss-core-routing-") as folder:
+    root = Path(folder)
+    for name in ("primary/degauss/menu.rbf", "primary/menu.rbf", "games/Game.rbf"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(32))
+    source, binary = root / "loader.cpp", root / "loader"
+    source.write_text(loader_test.replace("PRODUCTION_LOADER", loader))
+    subprocess.run(["c++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary), folder], check=True)

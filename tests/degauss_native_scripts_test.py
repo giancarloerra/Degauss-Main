@@ -24,6 +24,7 @@ static bool degauss_starting_script_return = false;
 static constexpr int DEGAUSS_NATIVE_SCRIPT_EXIT = 42;
 static constexpr const char *DEGAUSS_SCRIPT_RETURN = "RETURN_PATH";
 enum { MENU_SCRIPTS_FB = 1, MENU_SCRIPTS_FB2, MENU_SYSTEM1, MENU_SCRIPTS };
+constexpr int MENU_SYSTEM_SUB_SCRIPTS = 5;
 static constexpr int DISABLE_KEYBOARD = 1, UPSTROKE = 0x8000;
 static int menustate = MENU_SCRIPTS_FB, menusub = 0, c = 0;
 static char selPath[1024] = {}, Selected_F[16][1024] = {};

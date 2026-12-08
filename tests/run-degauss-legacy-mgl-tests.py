@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,6 +11,7 @@ menu = (ROOT / "menu.cpp").read_text()
 start = menu.index("static bool LoadLegacyMgl(mgl_struct *mgl)")
 production = menu[start:menu.index("\n}\n", start) + 3]
 assert "if (mgl->state == 1) LoadLegacyMgl(mgl);" in menu
+assert "mgl->state = 7;\n\t\t\tLoadLegacyMgl(mgl);" in menu
 user_io = (ROOT / "user_io.cpp").read_text()
 assert "if (!mgl_get()->count || is_menu())" in user_io
 
@@ -44,9 +46,19 @@ static bool tos_disk_is_inserted(int) { return available; }
 static struct { unsigned long system_ctrl; } config = {};
 static const unsigned long TOS_CONTROL_DONGLE = 1;
 #define tos_debugf(...) ((void)0)
-static int FileLoad(const char *path, void *, int) {
-    record("st-cartridge", path, 0); return cartridge_available ? 128 * 1024 + 4 : 0;
+static bool real_media = false;
+static int FileLoad(const char *path, void *buffer, int limit) {
+    if (buffer && limit > 12) record("st-cartridge", path, 0);
+    if (!real_media) return available && cartridge_available ? 128 * 1024 + 4 : 0;
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return 0;
+    int result;
+    if (buffer) result = int(std::fread(buffer, 1, limit, f));
+    else { std::fseek(f, 0, SEEK_END); result = int(std::ftell(f)); }
+    std::fclose(f);
+    return result;
 }
+static void tos_upload(const char *path) { record("st-tos-reset", path, 0); }
 static void user_io_set_index(int) {}
 static void user_io_set_download(int on) { if (!on) operation += "-sent"; }
 static void user_io_file_tx_data(uint8_t *, int) {}
@@ -83,7 +95,7 @@ static void loaded(int family, char type, int index, const char *op, int slot) {
     assert(operation == op && selected_index == slot);
     assert(loaded_path == "/media/usb0/games/Test/Game.img");
 }
-int main() {
+int main(int argc, char **argv) {
     // Reuse the OSD's floppy and hard-disk slots, including secondary slots.
     for (int i = 0; i < 4; i++) loaded(1, 'S', i, "st-disk", i);
     loaded(1, 'F', 0, "st-cartridge-sent", 0);
@@ -154,6 +166,19 @@ int main() {
     auto invalid_tape_slot = request(3, 'F', 0, "Tape.mzf");
     assert(LoadLegacyMgl(&invalid_tape_slot));
     assert(invalid_tape_slot.done && error == "Unsupported file type or slot");
+    // Test disk-backed images using the real legacy dispatcher, stock media
+    // dispatcher and cartridge sender with a recording SPI boundary.
+    real_media = true;
+    for (int i = 1; i < argc; i += 2) {
+        assert(i + 1 < argc);
+        auto item = request(1, 'F', 0, argv[i + 1]);
+        assert(LoadLegacyMgl(&item) && !item.done && item.state == 3);
+        assert(operation == argv[i] && loaded_path == argv[i + 1]);
+        auto stock_cart = request(1, 'F', 2, argv[i + 1]);
+        assert(LoadLegacyMgl(&stock_cart) && !stock_cart.done && stock_cart.state == 3);
+        assert(operation.empty()); // F2 queues until the MGL's reset
+        assert(!std::strcmp(tos_cart_img, argv[i + 1]));
+    }
 }
 '''
 
@@ -163,8 +188,25 @@ with tempfile.TemporaryDirectory() as task_dir:
     st_source = (ROOT / "support/st/st_tos.cpp").read_text()
     st_start = st_source.index("static char tos_cart_img")
     st_end = st_source.index("\n}\n", st_start) + 3
-    source.write_text(dependencies + st_source[st_start:st_end] + production + checks)
+    native_at = st_source.index("int tos_mgl_load(")
+    native = st_source[native_at:st_source.index("\n}\n", native_at) + 3]
+    source.write_text(dependencies + st_source[st_start:st_end] + native + production + checks)
     subprocess.run(["c++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
                     "-I", str(ROOT), str(source), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    # Exercise documented TOS addresses and cartridge sizes. Nonstandard padded
+    # cartridges must not be mistaken for firmware just because of their size.
+    samples = []
+    for i, (size, base, suffix, expected) in enumerate([
+        (131072, 0, ".img", "st-cartridge-sent"), (131076, 0, ".stc", "st-cartridge-sent"),
+        (192 * 1024, 0xfc0000, ".img", "st-tos-reset"),
+        (256 * 1024, 0xe00000, ".img", "st-tos-reset"),
+        (256 * 1024, 0, ".img", "st-cartridge-sent"),
+        (192 * 1024, 0xfc0000, ".STC", "st-cartridge-sent"),
+    ]):
+        path = Path(task_dir) / (str(i) + suffix)
+        data = bytearray(size)
+        data[4:12] = (base + 0x30).to_bytes(4, "big") + base.to_bytes(4, "big")
+        path.write_bytes(data)
+        samples.extend([expected, str(path)])
+    subprocess.run([str(binary), *samples, *sys.argv[1:]], check=True)
 print("Native MGL dispatch checks passed")
