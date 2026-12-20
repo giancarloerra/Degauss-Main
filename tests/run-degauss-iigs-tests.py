@@ -53,6 +53,8 @@ with tempfile.TemporaryDirectory() as folder:
 
 # Exercise the actual converter and file writer, supplying only the FPGA transfer and UI.
 writer = (root / "file_io.cpp").read_text()
+reject = io.index("if (r == IIGS_REJECT)")
+rejection = io[reject:io.index("else if (r == IIGS_HANDLED)", reject)]
 start = writer.index("int FileWriteAdv(")
 write_test = r"""
 #include <cassert>
@@ -83,11 +85,27 @@ static std::vector<uint8_t> reply;
 void spi_block_write(const uint8_t *p,int,int n) {reply.assign(p,p+n);}
 int FileCanWrite(const char *p) {return !access(p,W_OK);}
 int FileReadAdv(fileTYPE *f,void *b,int n,int) {return fread(b,1,n,f->filp);}
-int FileSeek(fileTYPE *f,__off64_t n,int m) {return !fseeko(f->filp,n,m);}
+int FileSeek(fileTYPE *f,__off64_t n,int m) {
+    if(fseeko(f->filp,n,m)) return 0;
+    f->offset=ftello(f->filp);
+    return 1;
+}
 __off64_t FileGetSize(fileTYPE *f) {
     struct stat st; assert(!fstat(fileno(f->filp),&st)); return st.st_size;
 }
 /*WRITE_IMPL*/
+static struct { int state,done; } profile;
+static auto *mgl_get() {return &profile;}
+static int sd_image[16];
+static void FileClose(int *slot) { *slot=0; }
+static void check_rejection(int r,int index) {
+    int ret=1;
+    sd_image[index]=1;
+    *mgl_get()={2,0};
+    /*REJECT_IMPL*/
+    assert(!ret && !sd_image[index]);
+    assert(profile.done==(index>=5 && index<=8));
+}
 static int mount_disk(int slot,const char *name,int &rw) {
     auto &f=slots[slot];
     f.filp=fopen(name,"r+b");
@@ -343,7 +361,7 @@ static void test_ports() {
             assert(reply.size()==1024 && reply.front()==(ro?0:44));
             assert(std::vector<uint8_t>(reply.begin()+512,reply.end())==std::vector<uint8_t>(512));
             if(!ro) {
-                assert(mount_disk(5,name,rw)==IIGS_REJECT);
+                check_rejection(mount_disk(5,name,rw),5);
                 eject(5);
             }
             eject(slot);
@@ -366,12 +384,12 @@ static void test_ports() {
     FILE *raw=fopen("raw.po","wb"); assert(raw);
     assert(!ftruncate(fileno(raw),A2_35_IMAGE_SIZE)); fclose(raw);
     assert(mount_disk(1,"raw.po",rw)==IIGS_PASSTHRU && rw);
-    assert(mount_disk(7,"raw.po",rw)==IIGS_REJECT);
+    check_rejection(mount_disk(7,"raw.po",rw),7);
     eject(1);eject(7);
     assert(mount_disk(7,"raw.po",rw)==IIGS_HANDLED && rw);
     iigs_read(7,get_image(7),0,1,0);
     assert(reply.size()==512 && reply[0]==0);
-    assert(mount_disk(2,"raw.po",rw)==IIGS_REJECT);
+    check_rejection(mount_disk(2,"raw.po",rw),2);
     eject(7);eject(2);
     assert(mount_disk(2,"raw.po",rw)==IIGS_HANDLED && rw);
     assert(mount_disk(7,"raw.po",rw)==IIGS_REJECT);
@@ -405,7 +423,8 @@ int main() {
         assert(mount_disk(a,name,rw)==IIGS_HANDLED && rw);
         warnings=0;
         // Two independent snapshots of the same disk would clobber each other's saves.
-        assert(mount_disk(b,alias,rw)==IIGS_REJECT && warnings);
+        check_rejection(mount_disk(b,alias,rw),b);
+        assert(warnings);
         eject(b);
         const char *other=big?"other.po":"other.dsk";
         f=fopen(other,"wb"); assert(f);
@@ -441,7 +460,7 @@ int main() {
         eject(b);
     }
 }
-""".replace("/*WRITE_IMPL*/", writer[start:writer.index("\n}", start)+2])
+""".replace("/*WRITE_IMPL*/", writer[start:writer.index("\n}", start)+2]).replace("/*REJECT_IMPL*/", rejection)
 with tempfile.TemporaryDirectory() as folder:
     binary = Path(folder) / "writeback"
     subprocess.run(["c++", "-std=gnu++17", "-Wall", "-Wextra", "-Werror", "-I", str(root),

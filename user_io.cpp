@@ -2170,6 +2170,10 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 					int r = iigs_mount(index, name, &sd_image[index], &iigs_w);
 					if (r == IIGS_REJECT)
 					{
+						// Stop an active MGL after a refused extra IIgs drive.
+						// Otherwise a later step can run without that disk.
+						if (index >= 5 && index <= 8 && mgl_get()->state == 2)
+							mgl_get()->done = 1;
 						FileClose(&sd_image[index]);
 						ret = 0;
 					}
