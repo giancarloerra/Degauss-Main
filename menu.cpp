@@ -3113,7 +3113,7 @@ void HandleUI(void)
 						if ((is_saturn() && !(fs_Options & SCANO_SAVES)) || is_pce() || is_megacd() || is_3do() || is_x86() || is_pcat286() || is_cdi() || (is_psx() && !(fs_Options & SCANO_SAVES)) || is_neogeo() || (is_marty() && ioctl_index == MARTY_SLOT_CD) || (is_pcfx() && ioctl_index == PCFX_SLOT_CD))
 						{
 							//look for CHD too
-							if (!strcasestr(ext, "CHD"))
+							if (!strcasestr(ext, "CHD") && (!is_pcat286() || ioctl_index >= 4))
 							{
 								strcat(fs_pFileExt, "CHD");
 								strcat(ext, "CHD");

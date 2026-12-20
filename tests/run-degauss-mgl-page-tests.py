@@ -35,6 +35,8 @@ image_index = source[source.index('store_name = 0;', image_at):source.index('sub
 reject_start = source.index('\t\t// F/S option not found -> deactivate mgl.')
 reject_end = source.index('\n\t\t}\n', reject_start) + len('\n\t\t}\n')
 rejection = source[reject_start:reject_end]
+chd_start = source.index('if (!strcasestr(ext, "CHD")', image_at)
+append_chd = source[chd_start:source.index('int num = ScanDirectory(', chd_start)]
 test = r'''
 #include <cassert>
 #include <cstdint>
@@ -152,6 +154,18 @@ REJECTION
     return continued;
 }
 int main() {
+    // Only the PC/AT floppy and VHD rows must not gain a CD extension.
+    for(bool at : {true, false}) {
+        rows = {at ? "PCAT286" : "ao486"};
+        for (int ioctl_index = 0; ioctl_index < 6; ++ioctl_index) {
+            char ext[24], fs_pFileExt[24];
+            strcpy(ext,ioctl_index<2 ? "IMGIMAVFD" : "VHD");
+            strcpy(fs_pFileExt,ext);
+            APPEND_CHD
+            assert((strstr(ext,"CHD") != nullptr) == (!at || ioctl_index>=4));
+            assert(!strcmp(ext,fs_pFileExt));
+        }
+    }
     // The same disk row is hidden from the menu and normal MGLs, but an MRA
     // which explicitly requests it can load it even on a different page.
     rows = {"Core", "", "P2,Drives;", "H2P2SC3,IMG,Media;"};
@@ -349,6 +363,7 @@ for marker, snippet in (
     ('MENU_ACTIONS', menu_actions), ('LOOKUP', lookup),
     ('FILE_INDEX', file_index), ('IMAGE_INDEX', image_index),
     ('REJECTION', rejection),
+    ('APPEND_CHD', append_chd),
 ):
     test = test.replace(marker, snippet)
 with tempfile.TemporaryDirectory(prefix='degauss-mgl-pages-') as tmp:
