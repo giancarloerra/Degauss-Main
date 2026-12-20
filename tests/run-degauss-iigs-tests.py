@@ -76,11 +76,14 @@ void DisableIO() {}
 uint16_t fpga_spi(uint16_t) {return 0;}
 int user_io_get_width() {return 1;}
 void spi_block_read(uint8_t *p,int,int n) {memcpy(p,transfer,n);}
-void spi_block_write(const uint8_t *,int,int) {}
+static std::vector<uint8_t> reply;
+void spi_block_write(const uint8_t *p,int,int n) {reply.assign(p,p+n);}
 int FileCanWrite(const char *p) {return !access(p,W_OK);}
 int FileReadAdv(fileTYPE *f,void *b,int n,int) {return fread(b,1,n,f->filp);}
 int FileSeek(fileTYPE *f,__off64_t n,int m) {return !fseeko(f->filp,n,m);}
-__off64_t FileGetSize(fileTYPE *f) {return f->size;}
+__off64_t FileGetSize(fileTYPE *f) {
+    struct stat st; assert(!fstat(fileno(f->filp),&st)); return st.st_size;
+}
 /*WRITE_IMPL*/
 static int mount_disk(int slot,const char *name,int &rw) {
     auto &f=slots[slot];
@@ -96,7 +99,7 @@ static void eject(int slot) {
     slots[slot].filp=nullptr;
     iigs_unmount(slot);
 }
-static void write_track(int slot,bool big,size_t pos,uint8_t value, bool valid=true) {
+static void write_track(int slot,bool big,size_t pos,uint8_t value, const char *verify=nullptr, bool valid=true) {
     std::vector<uint8_t> input(big?A2_35_IMAGE_SIZE:A2_525_IMAGE_SIZE), encoded(2*1024*1024);
     for(size_t i=0;i<8192;i++)input[i]=uint8_t((value*73471u+i*19435u)*(i+19u)>>14);
     input[pos]=value;
@@ -111,11 +114,68 @@ static void write_track(int slot,bool big,size_t pos,uint8_t value, bool valid=t
         iigs_write(slot,&slots[slot],off/512,0);++sent;
     }
     assert(sent>0);
+    if (verify) {
+        FILE *f=fopen(verify,"rb");
+        assert(f);
+        std::vector<uint8_t> actual(big?12*512:A2_TRACK_SIZE);
+        assert(fread(actual.data(),1,actual.size(),f)==actual.size());fclose(f);
+        assert(!memcmp(actual.data(),input.data(),actual.size()));
+    }
 }
 static int byte_at(const char *name,int at) {
     FILE *f=fopen(name,"rb"); assert(f);fseek(f,at,SEEK_SET);int ch=getc(f);fclose(f);return ch;
 }
+static void test_ports() {
+    const char *name="protected.2mg";
+    int rw;
+    std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(data.size()+64+512,0x72);
+    assert(twomg_build(img.data(),img.size(),data.data(),data.size(),1)==64+data.size());
+    uint8_t block[512]; memset(block,44,sizeof(block));
+    transfer=block;
+    for (bool ro:{false,true}) {
+        img[19]=ro?128:0;
+        FILE *f=fopen(name,"wb"); assert(f);
+        assert(fwrite(img.data(),1,img.size(),f)==img.size()); fclose(f);
+        for(int slot:{0,1,7,8}) {
+            assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw==!ro);
+            fileTYPE *disk=get_image(slot);
+            assert(disk->size==(int64_t)data.size());
+            iigs_write(slot,disk,data.size()/512-1,0);
+            assert(disk->size==(int64_t)data.size());
+            assert(byte_at(name,data.size()+64-512)==(ro?0:44));
+            iigs_write(slot,disk,data.size()/512,0);
+            assert(byte_at(name,data.size()+64)==0x72);
+            iigs_read(slot,disk,data.size()/512-1,2,0);
+            assert(reply.size()==1024 && reply.front()==(ro?0:44));
+            assert(std::vector<uint8_t>(reply.begin()+512,reply.end())==std::vector<uint8_t>(512));
+            if(!ro) {
+                assert(mount_disk(5,name,rw)==IIGS_REJECT);
+                eject(5);
+            }
+            eject(slot);
+        }
+        assert(mount_disk(5,name,rw)==IIGS_HANDLED && rw==!ro);
+        if(!ro) {
+            assert(mount_disk(8,name,rw)==IIGS_REJECT);
+            eject(8);
+        } else {
+            iigs_write(5,&slots[5],3,0);
+            assert(byte_at(name,64)==0);
+        }
+        eject(5);
+    }
+    // Raw SmartPort media uses the generic service but still owns its file.
+    FILE *raw=fopen("raw.po","wb"); assert(raw);
+    assert(!ftruncate(fileno(raw),A2_35_IMAGE_SIZE)); fclose(raw);
+    assert(mount_disk(7,"raw.po",rw)==IIGS_PASSTHRU && rw);
+    assert(mount_disk(2,"raw.po",rw)==IIGS_REJECT);
+    eject(7);eject(2);
+    assert(mount_disk(2,"raw.po",rw)==IIGS_HANDLED && rw);
+    assert(mount_disk(7,"raw.po",rw)==IIGS_REJECT);
+    eject(2);eject(7);
+}
 int main() {
+    test_ports();
     for(bool big:{true,false}) {
         int a=big?2:3,b=a+3,rw=1;
         const char *name=big?"test.po":"test.dsk",*alias=big?"same.po":"same.dsk";
@@ -132,17 +192,17 @@ int main() {
         assert(!ftruncate(fileno(f),big?A2_35_IMAGE_SIZE:A2_525_IMAGE_SIZE));fclose(f);
         assert(mount_disk(b,other,rw)==IIGS_HANDLED && rw);
         warnings=0;
-        write_track(a,big,0,23);
-        write_track(b,big,0,31);
+        write_track(a,big,0,23,name);
+        write_track(b,big,0,31,other);
         assert(!warnings && byte_at(name,0)==23 && byte_at(other,0)==31);
         eject(a);eject(b);
         assert(mount_disk(b,alias,rw)==IIGS_HANDLED && rw);
         assert(mount_disk(a,name,rw)==IIGS_REJECT);
         eject(a);
         warnings=0;
-        write_track(b,big,0,71);
+        write_track(b,big,0,71,name);
         assert(!warnings && byte_at(name,0)==71);
-        write_track(b,big,0,99,false);
+        write_track(b,big,0,99,nullptr,false);
         assert(warnings==1 && byte_at(name,0)==71);
         eject(b);
         assert(mount_disk(b,name,rw)==IIGS_HANDLED && rw);

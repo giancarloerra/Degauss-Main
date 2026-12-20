@@ -21,8 +21,9 @@ static int        g_mode[16]    = {};
 static int64_t    g_hdr_off[16]  = {};
 static uint8_t   *g_woz[16]      = {};
 static size_t     g_woz_sz[16]   = {};
-// Converted-floppy write-back descriptor (mode 1):
+// Write permission for IIgs drives, including generic SmartPort images.
 static int        g_wb_ok[16]    = {};  // write-back supported (and file writable)
+// Converted-floppy write-back descriptor (mode 1):
 static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
 static int        g_wb_order[16] = {};  // 5.25 source order: 0 = DOS, 1 = ProDOS
@@ -170,6 +171,27 @@ static uint8_t *build_woz(int kind, A2SectorOrder order_525,
 	return woz;
 }
 
+// A converted floppy saves a whole decoded track. A second writer, even a
+// SmartPort unit with another name for the same file, would lose updates.
+static bool iigs_writer_available(int index, fileTYPE *f)
+{
+	for (int i = 0; i < 9; ++i) {
+		if (i == index || !g_wb_ok[i]) continue;
+		FILE *other = get_image(i)->filp;
+		if (!other) continue; // ejected
+		struct stat a, b;
+		if (!f->filp || fstat(fileno(f->filp), &a) || fstat(fileno(other), &b)) {
+			reject("Could not check the mounted disk images.");
+			return false;
+		}
+		if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+			reject("This disk is already mounted in another drive.");
+			return false;
+		}
+	}
+	return true;
+}
+
 int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 {
 	if (!iigs_is_core()) return IIGS_PASSTHRU;
@@ -191,7 +213,9 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 	int is_nib = (f->size == A2_NIB_IMAGE_SIZE);
 	TwoMG m;
 	int is_2mg = twomg_parse(head, f->size, &m);
-	int is_dc42 = dc42_probe(head, f->size);
+	DC42 dc;
+	int is_dc42 = dc42_parse(head, f->size, &dc);
+	const bool writable = *out_writable && !f->zip && !(is_2mg && m.write_protected);
 
 	if (kind == 0) {
 		// ----- hard-disk slot: permissive (any ProDOS-order block image) -----
@@ -203,12 +227,14 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 		int64_t off = 0;
 		if (is_2mg)       off = m.data_offset;
 		else if (is_dc42) off = 84;
+		if (writable && a2_core_kind() == 1 && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		g_wb_ok[index] = writable;
 		if (off == 0) return IIGS_PASSTHRU;   // raw .po/.hdv: generic path serves it
 
 		g_mode[index]    = 0;
 		g_hdr_off[index] = off;
-		if (f->size > off) f->size -= off;     // core sees the payload size
-		*out_writable = FileCanWrite(name);
+		f->size = is_2mg ? m.data_len : dc.data_size;
+		*out_writable = writable;
 		printf("IIgs: HDD slot %d, header offset %lld, payload %lld bytes\n",
 		       index, (long long)off, (long long)f->size);
 		return IIGS_HANDLED;
@@ -292,25 +318,10 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			       order_525 == A2_ORDER_PRODOS ? "ProDOS" : "DOS");
 		}
 	}
-	if (!FileCanWrite(name)) wb_ok = 0;
-
-	// Paired IIgs drives must not write back independent snapshots of one disk.
-	if (wb_ok && a2_core_kind() == 1) {
-		const int peer = index < 5 ? index + 3 : index - 3; // S2/S5, S3/S6
-		FILE *other = get_image(peer)->filp;
-		if (g_wb_ok[peer] && other) {
-			struct stat a, b;
-			if (!f->filp || fstat(fileno(f->filp), &a) || fstat(fileno(other), &b)) {
-				free(raw);
-				reject("Could not check the other floppy drive.");
-				return IIGS_REJECT;
-			}
-			if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
-				free(raw);
-				reject("This disk is already mounted in the other drive.");
-				return IIGS_REJECT;
-			}
-		}
+	if (!writable) wb_ok = 0;
+	if (wb_ok && a2_core_kind() == 1 && !iigs_writer_available(index, f)) {
+		free(raw);
+		return IIGS_REJECT;
 	}
 
 	size_t woz_sz = 0;
@@ -362,8 +373,10 @@ void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 			memcpy(buf, g_woz[disk] + off, n < sz ? (size_t)n : sz);
 		}
 	} else {
-		if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
-			int r = FileReadAdv(f, buf, sz);
+		if (lba < (uint64_t)f->size / 512 &&
+		    FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
+			uint64_t remaining = f->size - lba * 512;
+			int r = FileReadAdv(f, buf, remaining < sz ? (uint32_t)remaining : sz);
 			if (r < 0) memset(buf, 0, sz);
 		}
 	}
@@ -381,10 +394,17 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	spi_block_read(chunk, user_io_get_width(), 512);
 	DisableIO();
 
+	if (!g_wb_ok[disk]) return;
 	if (g_mode[disk] == 0) {
-		// Hard disk: write straight back to the file at the header offset.
-		if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET))
-			FileWriteAdv(f, chunk, 512);
+		// The translated offset includes a header. FileWriteAdv can refresh
+		// f->size from the host file, including metadata after the payload.
+		const int64_t length = f->size;
+		if (lba >= (uint64_t)length / 512) return;
+		if (!FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET) ||
+		    FileWriteAdv(f, chunk, 512) != 512) {
+			InfoMessage("Could not write the disk image. Check storage.", 5000, "Disk write failed");
+		}
+		f->size = length;
 		return;
 	}
 
@@ -392,7 +412,6 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	// supported) decode the affected track and persist it to the source image.
 	uint64_t off = lba * 512;
 	if (g_woz[disk] && off + 512 <= g_woz_sz[disk]) memcpy(g_woz[disk] + off, chunk, 512);
-	if (!g_wb_ok[disk]) return;
 
 	int t = a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba);
 	if (t < 0) return;   // header block (TMAP/TRKS dir) — nothing to persist
