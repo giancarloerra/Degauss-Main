@@ -40,7 +40,7 @@ static int a2_core_kind(void)
 }
 
 // Slot kinds: 0 = hard disk; 1 = 3.5"; 2 = 5.25". -1 = not a slot we handle.
-//   Apple IIgs (Apple-IIgs.sv, VDNUM=4): S0,S1 = hard disk; S2 = 3.5"; S3 = 5.25".
+// IIgs: S0/S1/S7/S8 SmartPort, S2/S5 3.5", S3/S6 5.25". S4 is BRAM.
 //   Apple //e  (Apple-II.sv,   VDNUM=3): S0,S2 = 5.25" (Disk II drives 1/2); S1 = hard disk.
 // The //e core's Disk II is the same WOZ engine as the IIgs's, so its floppy
 // slots get the same treatment: native WOZ passed through, everything else
@@ -49,9 +49,9 @@ static int slot_kind(int index)
 {
 	switch (a2_core_kind()) {
 	case 1:
-		if (index == 0 || index == 1) return 0;  // HDD
-		if (index == 2) return 1;                 // 3.5"
-		if (index == 3) return 2;                 // 5.25"
+		if (index == 0 || index == 1 || index == 7 || index == 8) return 0;
+		if (index == 2 || index == 5) return 1;
+		if (index == 3 || index == 6) return 2;
 		return -1;
 	case 2:
 		if (index == 1) return 0;                 // HDD (slot 7)
