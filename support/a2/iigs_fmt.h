@@ -107,6 +107,7 @@ void a2_dos_track_to_prodos(uint8_t *dst, const uint8_t *src);
 // dsk is 143360 bytes in DOS order; nib is 232960 bytes. Ported from the live
 // dsk2nib_lib.cpp path so encode/decode are exact inverses.
 void a2_dsk_to_nib(uint8_t *nib, const uint8_t *dsk);
+int  a2_iigs_has_nib_sector(const uint8_t *nib, size_t size);
 int  a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib);   // 1 if all tracks parsed
 
 // ---- 5.25" per-track nibble encode/decode (NIB write-back) ----

@@ -512,6 +512,19 @@ static int nib_track_to_dsk_track(const uint8_t *nt, uint8_t *dt, int expected_t
 	return got;
 }
 
+// An unheadered 455-block disk may be a NIB renamed with a raw-image suffix.
+int a2_iigs_has_nib_sector(const uint8_t *nib, size_t size)
+{
+	if (size != A2_NIB_IMAGE_SIZE) return 0;
+	uint8_t data[A2_SECTOR_SIZE];
+	for (int i = 0; i < A2_TRACKS_525; ++i) {
+		int tr, sector, consumed;
+		if (parse_nib_sector(nib + i * A2_NIB_TRACK_SIZE, A2_NIB_TRACK_SIZE,
+		                     data, &tr, &sector, &consumed, i) && sector < A2_SECTORS_PER_TRACK) return 1;
+	}
+	return 0;
+}
+
 int a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib)
 {
 	int ok = 1;

@@ -214,8 +214,7 @@ static void test_iigs_nib_layout() {
         assert(warnings>0);
         f=fopen(name,"rb"); assert(f);
         assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
-        assert(memcmp(image.data(),actual.data(),start+181));
-        assert(!memcmp(image.data()+start+181,actual.data()+start+181,image.size()-start-181));
+        assert(image==actual); // safe to eject immediately after the failed save
         warnings=0;
         write_track(slot,false,0,72);
         eject(slot);
@@ -322,6 +321,14 @@ static void test_ports() {
     // Raw HDV / PO may be exactly 455 blocks. A 2MG with trailing
     // metadata can have the same total size as a 5.25-inch NIB.
     std::vector<uint8_t> sized(A2_NIB_IMAGE_SIZE), blocks(454*512);
+    std::vector<uint8_t> plain(A2_525_IMAGE_SIZE), mislabeled(A2_NIB_IMAGE_SIZE);
+    a2_dsk_to_nib(mislabeled.data(),plain.data());
+    FILE *mis=fopen("floppy.po","wb"); assert(mis);
+    assert(fwrite(mislabeled.data(),1,mislabeled.size(),mis)==mislabeled.size()); fclose(mis);
+    for (int slot:{0,1,7,8}) {
+        assert(mount_disk(slot,"floppy.po",rw)==IIGS_REJECT);
+        eject(slot);
+    }
     for (const char *path:{"disk.hdv","disk.po","disk.2mg"}) {
         if(!strcmp(path,"disk.2mg"))
             assert(twomg_build(sized.data(),sized.size(),blocks.data(),blocks.size(),1)==64+blocks.size());
@@ -441,6 +448,26 @@ int main() {
         warnings=0;
         write_track(b,big,0,71,name);
         assert(!warnings && byte_at(name,0)==71);
+        // Stop the write after 181 bytes. Even without a retry, a fresh
+        // reader must see the entire original track, not a mixed image.
+        std::vector<uint8_t> before(big?12*512:A2_TRACK_SIZE), after(before.size());
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(before.data(),1,before.size(),f)==before.size()); fclose(f);
+        struct rlimit original;
+        assert(!getrlimit(RLIMIT_FSIZE,&original));
+        auto handler=signal(SIGXFSZ,SIG_IGN);
+        assert(handler!=SIG_ERR);
+        struct rlimit limited={181,original.rlim_max};
+        assert(!setrlimit(RLIMIT_FSIZE,&limited));
+        write_track(b,big,0,51);
+        assert(!setrlimit(RLIMIT_FSIZE,&original));
+        signal(SIGXFSZ,handler);
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(after.data(),1,after.size(),f)==after.size()); fclose(f);
+        assert(warnings==1 && before==after);
+        warnings=0;
+        write_track(b,big,0,71,name);
+        assert(!warnings);
         write_track(b,big,0,99,nullptr,false);
         assert(warnings==1 && byte_at(name,0)==71);
         eject(b);

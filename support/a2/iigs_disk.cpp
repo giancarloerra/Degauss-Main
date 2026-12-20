@@ -5,6 +5,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "../../file_io.h"
 #include "../../user_io.h"
@@ -228,6 +229,14 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 
 	if (kind == 0) {
 		// ----- hard-disk slot: permissive (any ProDOS-order block image) -----
+		if (iigs && !is_2mg && !is_dc42 && !is_nib && wt <= 0 && f->size == A2_NIB_IMAGE_SIZE) {
+			size_t size = 0;
+			uint8_t *raw = read_all(f, &size);
+			if (!raw) { reject("Could not read the disk image."); return IIGS_REJECT; }
+			bool nib = a2_iigs_has_nib_sector(raw, size);
+			free(raw);
+			if (nib) { reject("NIB floppy detected. Use a 5.25\" drive."); return IIGS_REJECT; }
+		}
 		if (wt > 0)   { reject("Hard-disk slot needs a ProDOS block image, not a WOZ floppy."); return IIGS_REJECT; }
 		if (is_nib)   { reject("Hard-disk slot needs a ProDOS block image, not a .nib floppy."); return IIGS_REJECT; }
 		if (is_2mg && m.format != 1) { reject("This 2MG is DOS/NIB order; not a ProDOS hard-disk image."); return IIGS_REJECT; }
@@ -466,12 +475,25 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		return false;
 	};
 	auto save = [&](int64_t offset, uint8_t *data, int length) {
-		bool saved = FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) &&
-		             FileWriteAdv(f, data, length) == length;
-		if (!saved && iigs && !g_save_failed[disk]) {
+		offset += g_wb_off[disk];
+		if (!iigs) {
+			if (FileSeek(f, offset, SEEK_SET)) FileWriteAdv(f, data, length);
+			return;
+		}
+		// IIgs writes a decoded track. A short write must not leave a
+		// partially updated track on eject. Preserve the overwritten prefix.
+		static uint8_t before[A2_NIB_TRACK_SIZE];
+		const int fd = f->filp ? fileno(f->filp) : -1;
+		ssize_t written = -1;
+		if (fd >= 0 && length > 0 && length <= (int)sizeof(before) &&
+		    pread64(fd, before, length, offset) == length)
+			written = pwrite64(fd, data, length, offset);
+		if (written > 0 && written < length && pwrite64(fd, before, written, offset) != written) {
+			InfoMessage("Could not restore the floppy track. Check the disk image.", 5000, "Disk write failed");
+		} else if (written != length && !g_save_failed[disk]) {
 			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
 		}
-		if (iigs) g_save_failed[disk] = !saved;
+		g_save_failed[disk] = written != length;
 	};
 
 	if (g_wb_kind[disk] == 1) {
