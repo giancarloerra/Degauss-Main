@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "../../file_io.h"
 #include "../../user_io.h"
@@ -293,6 +294,25 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 	}
 	if (!FileCanWrite(name)) wb_ok = 0;
 
+	// Paired IIgs drives must not write back independent snapshots of one disk.
+	if (wb_ok && a2_core_kind() == 1) {
+		const int peer = index < 5 ? index + 3 : index - 3; // S2/S5, S3/S6
+		FILE *other = get_image(peer)->filp;
+		if (g_wb_ok[peer] && other) {
+			struct stat a, b;
+			if (!f->filp || fstat(fileno(f->filp), &a) || fstat(fileno(other), &b)) {
+				free(raw);
+				reject("Could not check the other floppy drive.");
+				return IIGS_REJECT;
+			}
+			if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+				free(raw);
+				reject("This disk is already mounted in the other drive.");
+				return IIGS_REJECT;
+			}
+		}
+	}
+
 	size_t woz_sz = 0;
 	uint8_t *woz = build_woz(kind, order_525, raw, raw_len, &woz_sz);
 	free(raw);
@@ -377,35 +397,52 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	int t = a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba);
 	if (t < 0) return;   // header block (TMAP/TRKS dir) — nothing to persist
 
+	// A track arrives block by block. Never save stale sectors from a partial
+	// decode. Each save covers the whole track: only the final result persists.
+	auto last_block = [&]() {
+		return a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba + 1) != t;
+	};
+	auto decoded = [&](int got, int expected) {
+		if (a2_core_kind() != 1) return got > 0;  // retain Apple //e behaviour
+		if (got > 0 && got == expected) return true;
+		if (last_block())
+			InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
+		return false;
+	};
+	auto save = [&](int64_t offset, uint8_t *data, int length) {
+		bool saved = FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) &&
+		             FileWriteAdv(f, data, length) == length;
+		if (!saved && a2_core_kind() == 1 && last_block()) {
+			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
+		}
+	};
+
 	if (g_wb_kind[disk] == 1) {
 		// 3.5": decode the track's ProDOS blocks, write that block range back.
 		static uint8_t po[A2_35_IMAGE_SIZE];
 		int base = 0, cnt = 0;
-		if (a2_woz35_decode_track(g_woz[disk], g_woz_sz[disk], t, po, &base, &cnt) > 0) {
-			if (FileSeek(f, g_wb_off[disk] + (int64_t)base * 512, SEEK_SET))
-				FileWriteAdv(f, po + (size_t)base * 512, (size_t)cnt * 512);
-		}
+		int got = a2_woz35_decode_track(g_woz[disk], g_woz_sz[disk], t, po, &base, &cnt);
+		if (decoded(got, cnt)) save((int64_t)base * 512, po + (size_t)base * 512, cnt * 512);
 	} else {
 		// 5.25": decode the DOS-order track and restore the detected source order.
 		static uint8_t dsk[A2_525_IMAGE_SIZE];
 		int got = a2_woz525_decode_track(g_woz[disk], g_woz_sz[disk], t, dsk);
+		if (!decoded(got, A2_SECTORS_PER_TRACK)) return;
 		if (g_wb_nib[disk]) {
 			// re-nibblize the whole track and persist to disk
 			if (got == A2_SECTORS_PER_TRACK) {
 				static uint8_t nibtrk[A2_NIB_TRACK_SIZE];
 				a2_dsk_track_to_nib(nibtrk, dsk + (size_t)t * A2_TRACK_SIZE, t);
-				if (FileSeek(f, g_wb_off[disk] + (int64_t)t * A2_NIB_TRACK_SIZE, SEEK_SET))
-					FileWriteAdv(f, nibtrk, A2_NIB_TRACK_SIZE);
+				save((int64_t)t * A2_NIB_TRACK_SIZE, nibtrk, A2_NIB_TRACK_SIZE);
 			}
-		} else if (got > 0) {
+		} else {
 			uint8_t out[A2_TRACK_SIZE];
 			const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
 			if (g_wb_order[disk] == 1)
 				a2_dos_track_to_prodos(out, src);
 			else
 				memcpy(out, src, A2_TRACK_SIZE);
-			if (FileSeek(f, g_wb_off[disk] + (int64_t)t * A2_TRACK_SIZE, SEEK_SET))
-				FileWriteAdv(f, out, A2_TRACK_SIZE);
+			save((int64_t)t * A2_TRACK_SIZE, out, A2_TRACK_SIZE);
 		}
 	}
 }
