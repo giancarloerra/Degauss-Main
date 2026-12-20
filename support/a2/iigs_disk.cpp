@@ -215,9 +215,10 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 	int is_2mg = twomg_parse(head, f->size, &m);
 	DC42 dc;
 	int is_dc42 = dc42_parse(head, f->size, &dc);
+	const bool iigs = a2_core_kind() == 1;
 	// DiskCopy headers carry a data checksum that block writes cannot maintain.
-	const bool writable = *out_writable && !f->zip && !(is_2mg && m.write_protected)
-	                    && !(is_dc42 && a2_core_kind() == 1);
+	const bool writable = iigs ? (*out_writable && !f->zip && !(is_2mg && m.write_protected) && !is_dc42)
+	                           : FileCanWrite(name);
 
 	if (kind == 0) {
 		// ----- hard-disk slot: permissive (any ProDOS-order block image) -----
@@ -229,13 +230,14 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 		int64_t off = 0;
 		if (is_2mg)       off = m.data_offset;
 		else if (is_dc42) off = 84;
-		if (writable && a2_core_kind() == 1 && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
 		g_wb_ok[index] = writable;
 		if (off == 0) return IIGS_PASSTHRU;   // raw .po/.hdv: generic path serves it
 
 		g_mode[index]    = 0;
 		g_hdr_off[index] = off;
-		f->size = is_2mg ? m.data_len : dc.data_size;
+		if (iigs) f->size = is_2mg ? m.data_len : dc.data_size;
+		else if (f->size > off) f->size -= off; // preserve the Apple //e disk layout
 		*out_writable = writable;
 		printf("IIgs: HDD slot %d, header offset %lld, payload %lld bytes\n",
 		       index, (long long)off, (long long)f->size);
@@ -272,7 +274,7 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			return IIGS_HANDLED;
 		}
 
-		if (writable && a2_core_kind() == 1 && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
 		g_wb_ok[index] = writable;
 		return IIGS_PASSTHRU;   // native WOZ on a real file: serve directly
 	}
@@ -323,7 +325,7 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 		}
 	}
 	if (!writable) wb_ok = 0;
-	if (wb_ok && a2_core_kind() == 1 && !iigs_writer_available(index, f)) {
+	if (iigs && wb_ok && !iigs_writer_available(index, f)) {
 		free(raw);
 		return IIGS_REJECT;
 	}
@@ -385,7 +387,7 @@ void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 			memcpy(buf, g_woz[disk] + off, n < sz ? (size_t)n : sz);
 		}
 	} else {
-		const int bytes = payload_bytes(f, lba, sz);
+		const int bytes = a2_core_kind() == 1 ? payload_bytes(f, lba, sz) : (int)sz;
 		if (bytes &&
 		    FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
 			int r = FileReadAdv(f, buf, bytes);
@@ -406,8 +408,15 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	spi_block_read(chunk, user_io_get_width(), 512);
 	DisableIO();
 
-	if (!g_wb_ok[disk]) return;
+	const bool iigs = a2_core_kind() == 1;
+	if (iigs && !g_wb_ok[disk]) return;
 	if (g_mode[disk] == 0) {
+		if (!iigs) {
+			// The Apple //e uses the original direct offset service.
+			if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET))
+				FileWriteAdv(f, chunk, 512);
+			return;
+		}
 		// The translated offset includes a header. FileWriteAdv can refresh
 		// f->size from the host file, including metadata after the payload.
 		const int64_t length = f->size;
@@ -425,6 +434,7 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	// supported) decode the affected track and persist it to the source image.
 	uint64_t off = lba * 512;
 	if (g_woz[disk] && off + 512 <= g_woz_sz[disk]) memcpy(g_woz[disk] + off, chunk, 512);
+	if (!g_wb_ok[disk]) return;
 
 	int t = a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba);
 	if (t < 0) return;   // header block (TMAP/TRKS dir) — nothing to persist
@@ -435,7 +445,7 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		return a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba + 1) != t;
 	};
 	auto decoded = [&](int got, int expected) {
-		if (a2_core_kind() != 1) return got > 0;  // retain Apple //e behaviour
+		if (!iigs) return got > 0;  // retain Apple //e behaviour
 		if (got > 0 && got == expected) return true;
 		if (last_block())
 			InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
@@ -444,7 +454,7 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	auto save = [&](int64_t offset, uint8_t *data, int length) {
 		bool saved = FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) &&
 		             FileWriteAdv(f, data, length) == length;
-		if (!saved && a2_core_kind() == 1 && last_block()) {
+		if (!saved && iigs && last_block()) {
 			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
 		}
 	};

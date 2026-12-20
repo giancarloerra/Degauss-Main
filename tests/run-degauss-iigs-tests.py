@@ -68,7 +68,8 @@ static int warnings;
 fileTYPE::fileTYPE() : filp(nullptr), mode(0), type(0), zip(nullptr), size(0), offset(0) {}
 fileTYPE::~fileTYPE() { if (filp) fclose(filp); }
 fileTYPE *get_image(int i) {return &slots[i];}
-char *user_io_get_core_name(int) { static char n[]="Apple-IIgs"; return n; }
+static char selected_core[32]="Apple-IIgs";
+char *user_io_get_core_name(int) { return selected_core; }
 char user_io_a2_woz_enabled() {return 1;}
 void InfoMessage(const char *s,int,const char*) {++warnings;printf("OSD: %s\n",s);}
 void EnableIO() {}
@@ -124,6 +125,30 @@ static void write_track(int slot,bool big,size_t pos,uint8_t value, const char *
 }
 static int byte_at(const char *name,int at) {
     FILE *f=fopen(name,"rb"); assert(f);fseek(f,at,SEEK_SET);int ch=getc(f);fclose(f);return ch;
+}
+static void test_apple_iie() {
+    // The IIe shares the driver, not the new IIgs drive semantics.
+    strcpy(selected_core,"Apple-II");
+    int rw;
+    const char *name="legacy.2mg";
+    std::vector<uint8_t> data(A2_525_IMAGE_SIZE), image(64+data.size()+512,0x72);
+    assert(twomg_build(image.data(),image.size(),data.data(),data.size(),1)==64+data.size());
+    image[19]=128;
+    FILE *f=fopen(name,"wb"); assert(f);
+    assert(fwrite(image.data(),1,image.size(),f)==image.size()); fclose(f);
+    assert(mount_disk(1,name,rw)==IIGS_HANDLED);
+    fprintf(stderr,"IIe HDD length=%lld writable=%d\n",(long long)slots[1].size,rw);
+    assert(slots[1].size==(int64_t)image.size()-64 && rw==FileCanWrite(name));
+    iigs_read(1,get_image(1),data.size()/512,1,0);
+    assert(reply.size()==512 && reply.front()==0x72);
+    eject(1);
+    assert(mount_disk(0,name,rw)==IIGS_HANDLED && rw==FileCanWrite(name));
+    write_track(0,false,0,29);
+    assert(byte_at(name,64)==29);
+    eject(0);
+    assert(mount_disk(5,name,rw)==IIGS_PASSTHRU);
+    eject(5);
+    strcpy(selected_core,"Apple-IIgs");
 }
 static void test_image_integrity() {
     int rw;
@@ -238,6 +263,7 @@ static void test_ports() {
     eject(7);
 }
 int main() {
+    test_apple_iie();
     test_image_integrity();
     test_ports();
     for(bool big:{true,false}) {
