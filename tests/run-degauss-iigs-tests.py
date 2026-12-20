@@ -150,6 +150,39 @@ static void test_apple_iie() {
     eject(5);
     strcpy(selected_core,"Apple-IIgs");
 }
+static void test_iigs_525_checksums() {
+    std::vector<uint8_t> input(A2_525_IMAGE_SIZE), nib(A2_NIB_IMAGE_SIZE), encoded(2*1024*1024);
+    input[0]=44;
+    for (bool address:{false,true}) {
+        const char *name="guard.dsk";
+        FILE *f=fopen(name,"wb"); assert(f);
+        assert(!ftruncate(fileno(f),input.size())); fclose(f);
+        int rw;
+        assert(mount_disk(6,name,rw)==IIGS_HANDLED && rw);
+        a2_dsk_to_nib(nib.data(),input.data());
+        size_t i=0;
+        while(i+3<nib.size() && memcmp(&nib[i],address?"\xd5\xaa\x96":"\xd5\xaa\xad",3)) ++i;
+        assert(i+346<512);
+        if(address) nib[i+10]^=1;
+        else nib[i+3+342]=nib[i+3+342]==0x96?0x97:0x96;
+        size_t n=a2_nib_to_woz525(encoded.data(),encoded.size(),nib.data());
+        assert(n);
+        // IIe and generic conversion retain the prior decoder.
+        std::vector<uint8_t> legacy(input.size());
+        assert(a2_woz525_decode_track(encoded.data(),n,0,legacy.data())==16);
+        assert(legacy[0]==44);
+        assert(a2_iigs_decode_525_for_write(encoded.data(),n,0,legacy.data())<16);
+        warnings=0;
+        for(size_t off=0;off+512<=n;off+=512) {
+            if(a2_woz_track_for_lba(encoded.data(),n,off/512)!=0) continue;
+            transfer=encoded.data()+off;
+            iigs_write(6,&slots[6],off/512,0);
+        }
+        fprintf(stderr,"IIgs bad %s checksum: first byte %d warnings %d\n",address?"address":"data",byte_at(name,0),warnings);
+        assert(warnings==1 && byte_at(name,0)==0);
+        eject(6);
+    }
+}
 static void test_image_integrity() {
     int rw;
     std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(2*1024*1024);
@@ -265,6 +298,7 @@ static void test_ports() {
 int main() {
     test_apple_iie();
     test_image_integrity();
+    test_iigs_525_checksums();
     test_ports();
     for(bool big:{true,false}) {
         int a=big?2:3,b=a+3,rw=1;

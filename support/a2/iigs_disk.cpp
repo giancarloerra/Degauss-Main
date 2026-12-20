@@ -468,7 +468,8 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	} else {
 		// 5.25": decode the DOS-order track and restore the detected source order.
 		static uint8_t dsk[A2_525_IMAGE_SIZE];
-		int got = a2_woz525_decode_track(g_woz[disk], g_woz_sz[disk], t, dsk);
+		auto decode = iigs ? a2_iigs_decode_525_for_write : a2_woz525_decode_track;
+		int got = decode(g_woz[disk], g_woz_sz[disk], t, dsk);
 		if (!decoded(got, A2_SECTORS_PER_TRACK)) return;
 		if (g_wb_nib[disk]) {
 			// re-nibblize the whole track and persist to disk

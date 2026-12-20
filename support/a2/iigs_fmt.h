@@ -137,6 +137,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_
                           int *base_block, int *block_count);
 // 5.25": decode one track into dsk (143360) at track*4096 (16 sectors, DOS order).
 int a2_woz525_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk);
+int a2_iigs_decode_525_for_write(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk);
 
 #ifdef __cplusplus
 }
