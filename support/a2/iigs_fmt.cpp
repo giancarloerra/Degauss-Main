@@ -1012,6 +1012,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 	int base = base_block_of_track(nt);
 	int want = sectors_per_region_35[region_of_track(nt)];
 	int got = 0;
+	uint16_t seen = 0;
 
 	int i = 0;
 	while (i + 3 < n && got < want) {
@@ -1019,10 +1020,11 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 			int dpos = i + 4;                        // skip mark(3) + spare(1)
 			if (dpos + 699 > n) break;
 			uint8_t lsec = un62(bytes[i + 3]);        // logical sector from spare byte
-			if (lsec < (uint8_t)want) {
+			if (lsec < (uint8_t)want && !(seen & (1U << lsec))) {
 				uint8_t sec[512];
 				if (decode_data_35(bytes + dpos, sec)) {
 					memcpy(po + (size_t)(base + lsec) * 512, sec, 512);
+					seen |= (1U << lsec);
 					got++;
 				}
 			}

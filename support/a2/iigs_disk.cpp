@@ -215,7 +215,9 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 	int is_2mg = twomg_parse(head, f->size, &m);
 	DC42 dc;
 	int is_dc42 = dc42_parse(head, f->size, &dc);
-	const bool writable = *out_writable && !f->zip && !(is_2mg && m.write_protected);
+	// DiskCopy headers carry a data checksum that block writes cannot maintain.
+	const bool writable = *out_writable && !f->zip && !(is_2mg && m.write_protected)
+	                    && !(is_dc42 && a2_core_kind() == 1);
 
 	if (kind == 0) {
 		// ----- hard-disk slot: permissive (any ProDOS-order block image) -----
@@ -270,6 +272,8 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			return IIGS_HANDLED;
 		}
 
+		if (writable && a2_core_kind() == 1 && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		g_wb_ok[index] = writable;
 		return IIGS_PASSTHRU;   // native WOZ on a real file: serve directly
 	}
 

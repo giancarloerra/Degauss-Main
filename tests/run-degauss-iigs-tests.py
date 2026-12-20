@@ -125,6 +125,40 @@ static void write_track(int slot,bool big,size_t pos,uint8_t value, const char *
 static int byte_at(const char *name,int at) {
     FILE *f=fopen(name,"rb"); assert(f);fseek(f,at,SEEK_SET);int ch=getc(f);fclose(f);return ch;
 }
+static void test_image_integrity() {
+    int rw;
+    std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(2*1024*1024);
+    size_t n=a2_po_to_woz35(img.data(),img.size(),data.data());
+    assert(n);
+    FILE *f=fopen("native.woz","wb"); assert(f);
+    assert(fwrite(img.data(),1,n,f)==n); fclose(f);
+    assert(mount_disk(2,"native.woz",rw)==IIGS_PASSTHRU && rw);
+    int second=mount_disk(5,"native.woz",rw);
+    eject(5);eject(2);
+    assert(mount_disk(5,"native.woz",rw)==IIGS_PASSTHRU && rw);
+    eject(5);
+    // Change the first data field's spare byte from sector 0 to sector 1.
+    // Twelve valid records, but one missing sector must prevent a track save.
+    size_t i=0;
+    while(i+3<n && memcmp(&img[i],"\xd5\xaa\xad\x96",4)) ++i;
+    assert(i+3<n);
+    img[i+3]=0x97;
+    int count=a2_woz35_decode_track(img.data(),n,0,data.data(),nullptr,nullptr);
+    n=dc42_build(img.data(),img.size(),data.data(),data.size(),0x22,"Test");
+    assert(n);
+    f=fopen("disk.dc42","wb"); assert(f);
+    assert(fwrite(img.data(),1,n,f)==n); fclose(f);
+    for(int slot:{0,1,7,8}) {
+        assert(mount_disk(slot,"disk.dc42",rw)==IIGS_HANDLED);
+        uint8_t block[512]={42}; transfer=block;
+        iigs_write(slot,get_image(slot),0,0);
+        int byte=byte_at("disk.dc42",84);
+        fprintf(stderr,"WOZ second rejected=%d unique=%d DiskCopy writable=%d byte=%d\n",
+            second==IIGS_REJECT,count,rw,byte);
+        assert(second==IIGS_REJECT && count==11 && !rw && !byte);
+        eject(slot);
+    }
+}
 static void test_ports() {
     const char *name="protected.2mg";
     int rw;
@@ -188,6 +222,7 @@ static void test_ports() {
     eject(7);
 }
 int main() {
+    test_image_integrity();
     test_ports();
     for(bool big:{true,false}) {
         int a=big?2:3,b=a+3,rw=1;
