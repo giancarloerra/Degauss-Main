@@ -358,3 +358,47 @@ with tempfile.TemporaryDirectory(prefix='degauss-mgl-pages-') as tmp:
     subprocess.run(['c++', '-std=c++14', '-Wall', '-Wextra', '-Werror', str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print('MGL page resolver: passed')
+
+# Repeated PC/AT and PC/XT resets must not retain the disk geometry probe.
+x86 = (root / "support/x86/x86.cpp").read_text()
+lookup = x86.index("struct hddInfo* FindHDDInfoBySize")
+geometry = r"""
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <unistd.h>
+#include <fcntl.h>
+#include <initializer_list>
+static bool xt;
+static bool is_pcxt() {return xt;}
+static bool is_pcat286() {return !xt;}
+static const char *getFullPath(char *name) {return name;}
+static const char *cdrom_parse(int,char*) {return nullptr;}
+static int ide_image[4], sectors, heads;
+static int ide_img_mount(int*,const char*,int) {return 1;}
+static void ide_img_set(int,int*,int,int s=0,int h=0) {sectors=s;heads=h;}
+""" + x86[x86.index("unsigned int hdd_table"):x86.index("typedef struct",x86.index("struct hddInfo hddInfos"))] + x86[lookup:x86.index("\n}",lookup)+2] + x86[x86.index("static void hdd_set("):x86.index("static uint8_t bin2bcd")] + """
+int main() {
+    char name[]="disk.vhd";
+    for(bool pcxt:{true,false}) {
+        xt=pcxt;
+        FILE *f=fopen(name,"wb");
+        assert(f && !ftruncate(fileno(f),306*4*17*512));
+        int fd=fileno(f);
+        fclose(f);
+        for(int i=0;i<3;i++) {
+            sectors=heads=0;
+            hdd_set(0,name);
+            assert(sectors==17 && heads==4);
+            int probe=open(name,O_RDONLY);
+            assert(probe==fd);
+            close(probe);
+        }
+    }
+}
+"""
+with tempfile.TemporaryDirectory() as folder:
+    binary = Path(folder) / "geometry"
+    subprocess.run(["c++","-std=c++17","-x","c++","-","-o",binary],input=geometry,text=True,check=True)
+    subprocess.run([binary],cwd=folder,check=True)

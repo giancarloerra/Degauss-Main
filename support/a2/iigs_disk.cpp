@@ -30,7 +30,6 @@ static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
 static int        g_wb_order[16] = {};  // 5.25 source order: 0 = DOS, 1 = ProDOS
 static int        g_wb_nib[16]   = {};  // 5.25 source is NIB (.nib / 2MG fmt 2): persist 6656B/track
-static uint8_t   *g_nib_source[16] = {}; // writable IIgs NIB source, before any disk write
 
 static int eqi(const char *a, const char *b) { return a && b && !strcasecmp(a, b); }
 
@@ -82,8 +81,6 @@ void iigs_unmount(int index)
 {
 	if (index < 0 || index >= 16) return;
 	if (g_woz[index]) { free(g_woz[index]); g_woz[index] = NULL; }
-	free(g_nib_source[index]);
-	g_nib_source[index] = NULL;
 	g_woz_sz[index] = 0;
 	g_hdr_off[index] = 0;
 	g_mode[index] = 0;
@@ -353,9 +350,7 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 
 	size_t woz_sz = 0;
 	uint8_t *woz = build_woz(kind, order_525, raw, raw_len, &woz_sz);
-	// Never rebuild a NIB layout from a partially written backing track.
-	if (woz && iigs && wb_nib && wb_ok) g_nib_source[index] = raw;
-	else free(raw);
+	free(raw);
 	if (!woz) { reject("Could not convert this disk to WOZ."); return IIGS_REJECT; }
 
 	g_mode[index]    = 1;
@@ -474,7 +469,7 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 			InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
 		return false;
 	};
-	auto save = [&](int64_t offset, uint8_t *data, int length) {
+	auto save = [&](int64_t offset, uint8_t *data, int length, const uint8_t *sectors = nullptr) {
 		offset += g_wb_off[disk];
 		if (!iigs) {
 			if (FileSeek(f, offset, SEEK_SET)) FileWriteAdv(f, data, length);
@@ -486,8 +481,17 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		const int fd = f->filp ? fileno(f->filp) : -1;
 		ssize_t written = -1;
 		if (fd >= 0 && length > 0 && length <= (int)sizeof(before) &&
-		    pread64(fd, before, length, offset) == length)
+		    pread64(fd, before, length, offset) == length) {
+			// Reuse the track read for rollback to retain NIB addresses and gaps.
+			if (sectors) {
+				memcpy(data, before, length);
+				if (!a2_iigs_update_nib_track(data, sectors, t)) {
+					if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+					return;
+				}
+			}
 			written = pwrite64(fd, data, length, offset);
+		}
 		if (written > 0 && written < length && pwrite64(fd, before, written, offset) != written) {
 			InfoMessage("Could not restore the floppy track. Check the disk image.", 5000, "Disk write failed");
 		} else if (written != length && !g_save_failed[disk]) {
@@ -511,18 +515,9 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		if (g_wb_nib[disk]) {
 			if (got == A2_SECTORS_PER_TRACK) {
 				static uint8_t nibtrk[A2_NIB_TRACK_SIZE];
-				const int64_t offset = (int64_t)t * A2_NIB_TRACK_SIZE;
 				const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
-				if (!iigs) {
-					a2_dsk_track_to_nib(nibtrk, src, t);
-				} else {
-					memcpy(nibtrk, g_nib_source[disk] + g_wb_off[disk] + offset, A2_NIB_TRACK_SIZE);
-					if (!a2_iigs_update_nib_track(nibtrk, src, t)) {
-						if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
-						return;
-					}
-				}
-				save(offset, nibtrk, A2_NIB_TRACK_SIZE);
+				if (!iigs) a2_dsk_track_to_nib(nibtrk, src, t);
+				save((int64_t)t * A2_NIB_TRACK_SIZE, nibtrk, A2_NIB_TRACK_SIZE, iigs ? src : nullptr);
 			}
 		} else {
 			uint8_t out[A2_TRACK_SIZE];

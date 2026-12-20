@@ -74,6 +74,7 @@ fileTYPE::~fileTYPE() { if (filp) fclose(filp); }
 fileTYPE *get_image(int i) {return &slots[i];}
 static char selected_core[32]="Apple-IIgs";
 char *user_io_get_core_name(int) { return selected_core; }
+char is_iigs() {return a2_core_kind()==1;}
 char user_io_a2_woz_enabled() {return 1;}
 void InfoMessage(const char *s,int,const char*) {++warnings;printf("OSD: %s\n",s);}
 void EnableIO() {}
@@ -104,7 +105,9 @@ static void check_rejection(int r,int index) {
     *mgl_get()={2,0};
     /*REJECT_IMPL*/
     assert(!ret && !sd_image[index]);
-    assert(profile.done==(index>=5 && index<=8));
+    // An MGL cannot continue with a missing IIgs disk, including when
+    // a new SmartPort drive already owns a disk requested in slot 2.
+    assert(profile.done==(a2_core_kind()==1));
 }
 static int mount_disk(int slot,const char *name,int &rw) {
     auto &f=slots[slot];
@@ -168,6 +171,7 @@ static void test_apple_iie() {
     eject(0);
     assert(mount_disk(5,name,rw)==IIGS_PASSTHRU);
     eject(5);
+    check_rejection(IIGS_REJECT,2); // the IIe keeps its original sequencing
     strcpy(selected_core,"Apple-IIgs");
 }
 static void test_iigs_nib_layout() {
@@ -184,6 +188,7 @@ static void test_iigs_nib_layout() {
         std::vector<uint8_t> image(nib.size()+64);
         if(wrapped) assert(twomg_build(image.data(),image.size(),nib.data(),nib.size(),2)==image.size());
         else image=nib;
+        if(wrapped) image.resize(image.size()+8192,0x72); // metadata beyond the track payload
         FILE *f=fopen(name,"wb"); assert(f);
         assert(fwrite(image.data(),1,image.size(),f)==image.size()); fclose(f);
         int rw;
@@ -198,6 +203,7 @@ static void test_iigs_nib_layout() {
         assert(!warnings && a2_nib_to_dsk(dsk.data(),actual.data()+start) && dsk[0]==35);
         assert(!memcmp(actual.data(),image.data(),start+70));
         assert(!memcmp(actual.data()+start+A2_NIB_TRACK_SIZE,nib.data()+A2_NIB_TRACK_SIZE,nib.size()-A2_NIB_TRACK_SIZE));
+        assert(!memcmp(actual.data()+start+nib.size(),image.data()+start+nib.size(),image.size()-start-nib.size()));
         // Force a real short write inside the first sector, then allow a
         // second full save without ejecting or remounting the image.
         assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);

@@ -501,6 +501,7 @@ static void hdd_set(int num, char* filename)
 		{
 			fseek(fd, 0L, SEEK_END);
 			size = ftello64(fd);
+			fclose(fd);
 			if ((hdd_fi = FindHDDInfoBySize(size)))
 			{
 				ide_img_set(num, present ? &ide_image[num] : 0, cd, hdd_fi->sectors, hdd_fi->heads);
