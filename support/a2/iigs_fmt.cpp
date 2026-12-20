@@ -535,6 +535,25 @@ int a2_nib_track_to_dsk(const uint8_t *nibtrack, uint8_t *dsktrack)
 	return nib_track_to_dsk_track(nibtrack, dsktrack);
 }
 
+// A NIB file already has its own address fields, sector order and gaps.
+// Re-encode only changed data fields rather than formatting the whole track.
+int a2_iigs_update_nib_track(uint8_t *nt, const uint8_t *dt, int track)
+{
+	int pos = 0;
+	uint16_t seen = 0;
+	for (int i = 0; i < A2_SECTORS_PER_TRACK; ++i) {
+		uint8_t sec[A2_SECTOR_SIZE];
+		int tr, s, consumed;
+		if (!parse_nib_sector(nt + pos, A2_NIB_TRACK_SIZE - pos, sec, &tr, &s, &consumed, track)
+		    || s < 0 || s >= A2_SECTORS_PER_TRACK || (seen & (1U << s))) return 0;
+		seen |= 1U << s;
+		pos += consumed; // just past the data checksum
+		const uint8_t *src = dt + DOS_PHYSICAL[s] * A2_SECTOR_SIZE;
+		if (memcmp(sec, src, A2_SECTOR_SIZE)) nibbilize(src, nt + pos - DATA_LEN - 1);
+	}
+	return 1;
+}
+
 // ===========================================================================
 // 5.25" "easy WOZ" (DOS-order DSK <-> WOZ2)
 // ===========================================================================

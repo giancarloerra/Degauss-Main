@@ -113,6 +113,8 @@ int  a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib);   // 1 if all tracks parse
 // Re-encode a DOS-order track as canonical NIB; unchanged tracks remain byte-stable.
 void a2_dsk_track_to_nib(uint8_t *nibtrack, const uint8_t *dsktrack, int track);
 int  a2_nib_track_to_dsk(const uint8_t *nibtrack, uint8_t *dsktrack);
+// IIgs only: patch sector data on a scratch copy; discard it on failure.
+int a2_iigs_update_nib_track(uint8_t *nibtrack, const uint8_t *dsktrack, int track);
 
 // ---- 5.25" "easy WOZ" (DOS-order DSK <-> WOZ2) ----
 // Builds a fully-allocated standard-layout WOZ2 (all 35 tracks present) so the

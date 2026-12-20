@@ -150,6 +150,47 @@ static void test_apple_iie() {
     eject(5);
     strcpy(selected_core,"Apple-IIgs");
 }
+static void test_iigs_nib_layout() {
+    for (int slot:{3,6}) for(bool wrapped:{false,true}) {
+        std::vector<uint8_t> dsk(A2_525_IMAGE_SIZE), nib(A2_NIB_IMAGE_SIZE);
+        a2_dsk_to_nib(nib.data(),dsk.data());
+        // Keep all address checksums valid but use volume 255 rather than 254.
+        for(size_t off=0;off<nib.size();off+=416) {
+            nib[off+52]^=1;
+            nib[off+58]^=1;
+        }
+        nib[0]=0xfe; // non-default gap
+        const char *name=wrapped?"custom.2mg":"custom.nib";
+        std::vector<uint8_t> image(nib.size()+64);
+        if(wrapped) assert(twomg_build(image.data(),image.size(),nib.data(),nib.size(),2)==image.size());
+        else image=nib;
+        FILE *f=fopen(name,"wb"); assert(f);
+        assert(fwrite(image.data(),1,image.size(),f)==image.size()); fclose(f);
+        int rw;
+        assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);
+        warnings=0;
+        write_track(slot,false,0,35);
+        eject(slot);
+        std::vector<uint8_t> actual(image.size());
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(actual.data(),1,actual.size(),f)==actual.size()); fclose(f);
+        size_t start=wrapped?64:0;
+        assert(!warnings && a2_nib_to_dsk(dsk.data(),actual.data()+start) && dsk[0]==35);
+        assert(!memcmp(actual.data(),image.data(),start+70));
+        assert(!memcmp(actual.data()+start+A2_NIB_TRACK_SIZE,nib.data()+A2_NIB_TRACK_SIZE,nib.size()-A2_NIB_TRACK_SIZE));
+        // A damaged source layout must not be replaced with a fresh template.
+        actual[start+58]^=1;
+        f=fopen(name,"wb"); assert(f);
+        assert(fwrite(actual.data(),1,actual.size(),f)==actual.size()); fclose(f);
+        assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);
+        warnings=0;
+        write_track(slot,false,0,72);
+        eject(slot);
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
+        assert(warnings==1 && image==actual);
+    }
+}
 static void test_iigs_525_checksums() {
     std::vector<uint8_t> input(A2_525_IMAGE_SIZE), nib(A2_NIB_IMAGE_SIZE), encoded(2*1024*1024);
     input[0]=44;
@@ -297,6 +338,7 @@ static void test_ports() {
 }
 int main() {
     test_apple_iie();
+    test_iigs_nib_layout();
     test_image_integrity();
     test_iigs_525_checksums();
     test_ports();

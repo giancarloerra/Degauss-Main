@@ -472,11 +472,21 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		int got = decode(g_woz[disk], g_woz_sz[disk], t, dsk);
 		if (!decoded(got, A2_SECTORS_PER_TRACK)) return;
 		if (g_wb_nib[disk]) {
-			// re-nibblize the whole track and persist to disk
 			if (got == A2_SECTORS_PER_TRACK) {
 				static uint8_t nibtrk[A2_NIB_TRACK_SIZE];
-				a2_dsk_track_to_nib(nibtrk, dsk + (size_t)t * A2_TRACK_SIZE, t);
-				save((int64_t)t * A2_NIB_TRACK_SIZE, nibtrk, A2_NIB_TRACK_SIZE);
+				const int64_t offset = (int64_t)t * A2_NIB_TRACK_SIZE;
+				const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
+				if (!iigs) {
+					a2_dsk_track_to_nib(nibtrk, src, t);
+				} else if (!FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) ||
+				           FileReadAdv(f, nibtrk, A2_NIB_TRACK_SIZE) != A2_NIB_TRACK_SIZE) {
+					if (last_block()) InfoMessage("Cannot read original NIB track. Check storage.", 5000, "Disk write failed");
+					return;
+				} else if (!a2_iigs_update_nib_track(nibtrk, src, t)) {
+					if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+					return;
+				}
+				save(offset, nibtrk, A2_NIB_TRACK_SIZE);
 			}
 		} else {
 			uint8_t out[A2_TRACK_SIZE];
