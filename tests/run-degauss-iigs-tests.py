@@ -128,8 +128,12 @@ static int byte_at(const char *name,int at) {
 static void test_image_integrity() {
     int rw;
     std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(2*1024*1024);
+    // Use nonzero payloads across all five track speeds.
+    for(size_t k=12*512;k<data.size();++k) data[k]=uint8_t((k*3391u)^(k>>9));
     size_t n=a2_po_to_woz35(img.data(),img.size(),data.data());
     assert(n);
+    std::vector<uint8_t> roundtrip(data.size());
+    assert(a2_woz35_to_po(roundtrip.data(),img.data(),n) && roundtrip==data);
     FILE *f=fopen("native.woz","wb"); assert(f);
     assert(fwrite(img.data(),1,n,f)==n); fclose(f);
     assert(mount_disk(2,"native.woz",rw)==IIGS_PASSTHRU && rw);
@@ -144,6 +148,15 @@ static void test_image_integrity() {
     assert(i+3<n);
     img[i+3]=0x97;
     int count=a2_woz35_decode_track(img.data(),n,0,data.data(),nullptr,nullptr);
+    // Corrupt the first copy's data with another legal GCR byte. It must
+    // not displace the later intact sector 1, or make a track look complete.
+    assert(i+4+703<=n);
+    img[i+4+17]=0x97;
+    int intact=a2_woz35_decode_track(img.data(),n,0,data.data(),nullptr,nullptr);
+    std::vector<uint8_t> zeros(512);
+    assert(intact==11 && !memcmp(&data[512],zeros.data(),512));
+    img[i+3]=0x96;
+    assert(a2_woz35_decode_track(img.data(),n,0,data.data(),nullptr,nullptr)==11);
     n=dc42_build(img.data(),img.size(),data.data(),data.size(),0x22,"Test");
     assert(n);
     f=fopen("disk.dc42","wb"); assert(f);

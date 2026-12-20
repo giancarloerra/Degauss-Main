@@ -839,7 +839,8 @@ static void encode_data_35(BitW *w, const uint8_t *buf)
 	bw_62(w, chk[0]);
 }
 
-// Decode one sector's 699-byte GCR data field back to 512 bytes. 1 ok.
+// 699 encoded bytes followed by four checksum bytes.
+static constexpr int GCR_FIELD_35 = 699 + 4;
 static int decode_data_35(const uint8_t *gcr, uint8_t *out512)
 {
 	uint8_t s0[175], s1[175], s2[175];
@@ -876,6 +877,10 @@ static int decode_data_35(const uint8_t *gcr, uint8_t *out512)
 		if (chk[1] >= 0x100) { chk[0]++; chk[1] &= 0xff; }
 		data[di++] = v2;
 	}
+	// Match encode_data_35 before publishing a sector or counting it as seen.
+	uint8_t top = ((chk[0] & 0xc0) >> 6) | ((chk[1] & 0xc0) >> 4) | ((chk[2] & 0xc0) >> 2);
+	if (un62(p[0]) != top || un62(p[1]) != (chk[2] & 0x3f) ||
+	    un62(p[2]) != (chk[1] & 0x3f) || un62(p[3]) != (chk[0] & 0x3f)) return 0;
 	memcpy(out512, data + TAG35, 512);
 	return 1;
 }
@@ -1018,7 +1023,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 	while (i + 3 < n && got < want) {
 		if (bytes[i] == 0xd5 && bytes[i + 1] == 0xaa && bytes[i + 2] == 0xad) {
 			int dpos = i + 4;                        // skip mark(3) + spare(1)
-			if (dpos + 699 > n) break;
+			if (dpos + GCR_FIELD_35 > n) break;
 			uint8_t lsec = un62(bytes[i + 3]);        // logical sector from spare byte
 			if (lsec < (uint8_t)want && !(seen & (1U << lsec))) {
 				uint8_t sec[512];
@@ -1028,7 +1033,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 					got++;
 				}
 			}
-			i = dpos + 699;
+			i = dpos + GCR_FIELD_35;
 		} else {
 			i++;
 		}
