@@ -173,6 +173,19 @@ static void test_ports() {
     assert(mount_disk(2,"raw.po",rw)==IIGS_HANDLED && rw);
     assert(mount_disk(7,"raw.po",rw)==IIGS_REJECT);
     eject(2);eject(7);
+    // Only the last byte belongs to the volume, not the trailing metadata.
+    data.resize(513); data.back()=73;
+    img.assign(64+data.size()+512,0x72);
+    assert(twomg_build(img.data(),img.size(),data.data(),data.size(),1)==64+data.size());
+    FILE *partial=fopen(name,"wb"); assert(partial);
+    assert(fwrite(img.data(),1,img.size(),partial)==img.size()); fclose(partial);
+    assert(mount_disk(7,name,rw)==IIGS_HANDLED && rw);
+    iigs_read(7,get_image(7),1,1,0);
+    std::vector<uint8_t> expected(512); expected[0]=73;
+    assert(reply==expected);
+    iigs_write(7,get_image(7),1,0);
+    assert(byte_at(name,576)==44 && byte_at(name,577)==0x72);
+    eject(7);
 }
 int main() {
     test_ports();

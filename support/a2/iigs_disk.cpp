@@ -354,6 +354,14 @@ int iigs_sd_service(int disk, fileTYPE *f, int op, uint64_t lba, int sz, int ack
 	return 1;
 }
 
+// Bound translated I/O to the payload even when the final sector is short.
+static int payload_bytes(const fileTYPE *f, uint64_t lba, int requested)
+{
+	if (f->size <= 0 || lba > ((uint64_t)f->size - 1) / 512) return 0;
+	int64_t remaining = f->size - (int64_t)(lba * 512);
+	return remaining < requested ? (int)remaining : requested;
+}
+
 void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 {
 	// Serve the whole request, as the generic SD path does: the IIgs WOZ
@@ -373,10 +381,10 @@ void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 			memcpy(buf, g_woz[disk] + off, n < sz ? (size_t)n : sz);
 		}
 	} else {
-		if (lba < (uint64_t)f->size / 512 &&
+		const int bytes = payload_bytes(f, lba, sz);
+		if (bytes &&
 		    FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
-			uint64_t remaining = f->size - lba * 512;
-			int r = FileReadAdv(f, buf, remaining < sz ? (uint32_t)remaining : sz);
+			int r = FileReadAdv(f, buf, bytes);
 			if (r < 0) memset(buf, 0, sz);
 		}
 	}
@@ -399,9 +407,10 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		// The translated offset includes a header. FileWriteAdv can refresh
 		// f->size from the host file, including metadata after the payload.
 		const int64_t length = f->size;
-		if (lba >= (uint64_t)length / 512) return;
+		const int bytes = payload_bytes(f, lba, 512);
+		if (!bytes) return;
 		if (!FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET) ||
-		    FileWriteAdv(f, chunk, 512) != 512) {
+		    FileWriteAdv(f, chunk, bytes) != bytes) {
 			InfoMessage("Could not write the disk image. Check storage.", 5000, "Disk write failed");
 		}
 		f->size = length;
