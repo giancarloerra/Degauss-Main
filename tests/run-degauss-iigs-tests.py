@@ -206,7 +206,10 @@ static void test_ports() {
             assert(mount_disk(8,name,rw)==IIGS_REJECT);
             eject(8);
         } else {
-            iigs_write(5,&slots[5],3,0);
+            // Write a valid converted track: a single arbitrary block can
+            // fail to decode even if the protection check is missing.
+            write_track(5,true,0,44);
+            transfer=block;
             assert(byte_at(name,64)==0);
         }
         eject(5);
