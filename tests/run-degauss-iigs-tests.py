@@ -61,6 +61,8 @@ write_test = r"""
 #include <cerrno>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <csignal>
 #include "support/a2/iigs_disk.cpp"
 static fileTYPE slots[16];
 static const uint8_t *transfer;
@@ -178,6 +180,31 @@ static void test_iigs_nib_layout() {
         assert(!warnings && a2_nib_to_dsk(dsk.data(),actual.data()+start) && dsk[0]==35);
         assert(!memcmp(actual.data(),image.data(),start+70));
         assert(!memcmp(actual.data()+start+A2_NIB_TRACK_SIZE,nib.data()+A2_NIB_TRACK_SIZE,nib.size()-A2_NIB_TRACK_SIZE));
+        // Force a real short write inside the first sector, then allow a
+        // second full save without ejecting or remounting the image.
+        assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);
+        struct rlimit original;
+        assert(!getrlimit(RLIMIT_FSIZE,&original));
+        auto handler=signal(SIGXFSZ,SIG_IGN);
+        assert(handler!=SIG_ERR);
+        struct rlimit limited={start+181,original.rlim_max};
+        assert(!setrlimit(RLIMIT_FSIZE,&limited));
+        warnings=0;
+        write_track(slot,false,0,51);
+        assert(!setrlimit(RLIMIT_FSIZE,&original));
+        signal(SIGXFSZ,handler);
+        assert(warnings>0);
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
+        assert(memcmp(image.data(),actual.data(),start+181));
+        assert(!memcmp(image.data()+start+181,actual.data()+start+181,image.size()-start-181));
+        warnings=0;
+        write_track(slot,false,0,72);
+        eject(slot);
+        f=fopen(name,"rb"); assert(f);
+        assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
+        assert(!warnings && a2_nib_to_dsk(dsk.data(),image.data()+start) && dsk[0]==72);
+        assert(!memcmp(actual.data(),image.data(),start+70));
         // A damaged source layout must not be replaced with a fresh template.
         actual[start+58]^=1;
         f=fopen(name,"wb"); assert(f);
@@ -274,6 +301,27 @@ static void test_image_integrity() {
 static void test_ports() {
     const char *name="protected.2mg";
     int rw;
+    // Raw HDV / PO may be exactly 455 blocks. A 2MG with trailing
+    // metadata can have the same total size as a 5.25-inch NIB.
+    std::vector<uint8_t> sized(A2_NIB_IMAGE_SIZE), blocks(454*512);
+    for (const char *path:{"disk.hdv","disk.po","disk.2mg"}) {
+        if(!strcmp(path,"disk.2mg"))
+            assert(twomg_build(sized.data(),sized.size(),blocks.data(),blocks.size(),1)==64+blocks.size());
+        FILE *f=fopen(path,"wb"); assert(f);
+        assert(fwrite(sized.data(),1,sized.size(),f)==sized.size()); fclose(f);
+        for(int slot:{7,8}) {
+            assert(mount_disk(slot,path,rw)==IIGS_HANDLED && rw);
+            assert(slots[slot].size==(int64_t)(!strcmp(path,"disk.2mg")?blocks.size():sized.size()));
+            uint8_t raw[512]={71}; transfer=raw;
+            iigs_write(slot,&slots[slot],0,0);
+            assert(byte_at(path,!strcmp(path,"disk.2mg")?64:0)==71);
+            assert(freopen("/dev/full","wb",slots[slot].filp));
+            warnings=0;
+            iigs_write(slot,&slots[slot],0,0);
+            assert(warnings==1);
+            eject(slot);
+        }
+    }
     std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(data.size()+64+512,0x72);
     assert(twomg_build(img.data(),img.size(),data.data(),data.size(),1)==64+data.size());
     uint8_t block[512]; memset(block,44,sizeof(block));
@@ -313,10 +361,16 @@ static void test_ports() {
         }
         eject(5);
     }
-    // Raw SmartPort media uses the generic service but still owns its file.
+    // Original drives keep their generic service. Newly signalled drives
+    // also enforce one writer and use IIgs write-failure reporting.
     FILE *raw=fopen("raw.po","wb"); assert(raw);
     assert(!ftruncate(fileno(raw),A2_35_IMAGE_SIZE)); fclose(raw);
-    assert(mount_disk(7,"raw.po",rw)==IIGS_PASSTHRU && rw);
+    assert(mount_disk(1,"raw.po",rw)==IIGS_PASSTHRU && rw);
+    assert(mount_disk(7,"raw.po",rw)==IIGS_REJECT);
+    eject(1);eject(7);
+    assert(mount_disk(7,"raw.po",rw)==IIGS_HANDLED && rw);
+    iigs_read(7,get_image(7),0,1,0);
+    assert(reply.size()==512 && reply[0]==0);
     assert(mount_disk(2,"raw.po",rw)==IIGS_REJECT);
     eject(7);eject(2);
     assert(mount_disk(2,"raw.po",rw)==IIGS_HANDLED && rw);
@@ -375,6 +429,13 @@ int main() {
         warnings=0;
         // A full filesystem cannot silently make a change appear saved only in RAM.
         assert(freopen("/dev/full","wb",slots[b].filp));
+        // A save can fail before the last block arrives. Check the very
+        // first complete decode, then finish the track without popup spam.
+        uint8_t first[512];
+        memcpy(first,g_woz[b]+1536,512);
+        transfer=first;
+        iigs_write(b,&slots[b],3,0);
+        assert(warnings==1);
         write_track(b,big,0,17);
         assert(warnings==1 && byte_at(name,0)==71);
         eject(b);

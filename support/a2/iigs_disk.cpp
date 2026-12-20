@@ -23,11 +23,13 @@ static uint8_t   *g_woz[16]      = {};
 static size_t     g_woz_sz[16]   = {};
 // Write permission for IIgs drives, including generic SmartPort images.
 static int        g_wb_ok[16]    = {};  // write-back supported (and file writable)
+static bool       g_save_failed[16] = {};
 // Converted-floppy write-back descriptor (mode 1):
 static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
 static int        g_wb_order[16] = {};  // 5.25 source order: 0 = DOS, 1 = ProDOS
 static int        g_wb_nib[16]   = {};  // 5.25 source is NIB (.nib / 2MG fmt 2): persist 6656B/track
+static uint8_t   *g_nib_source[16] = {}; // writable IIgs NIB source, before any disk write
 
 static int eqi(const char *a, const char *b) { return a && b && !strcasecmp(a, b); }
 
@@ -79,10 +81,13 @@ void iigs_unmount(int index)
 {
 	if (index < 0 || index >= 16) return;
 	if (g_woz[index]) { free(g_woz[index]); g_woz[index] = NULL; }
+	free(g_nib_source[index]);
+	g_nib_source[index] = NULL;
 	g_woz_sz[index] = 0;
 	g_hdr_off[index] = 0;
 	g_mode[index] = 0;
 	g_wb_ok[index] = 0;
+	g_save_failed[index] = false;
 	g_wb_kind[index] = 0;
 	g_wb_off[index] = 0;
 	g_wb_order[index] = 0;
@@ -210,7 +215,8 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 	const char *dot = strrchr(name, '.');
 	const char *ext = dot ? dot + 1 : NULL;
 	int wt     = woz_disk_type(head, hn);
-	int is_nib = (f->size == A2_NIB_IMAGE_SIZE);
+	// The 455-block NIB length is also a valid SmartPort volume size.
+	const bool is_nib = a2_core_kind() == 1 ? eqi(ext, "nib") : f->size == A2_NIB_IMAGE_SIZE;
 	TwoMG m;
 	int is_2mg = twomg_parse(head, f->size, &m);
 	DC42 dc;
@@ -232,7 +238,13 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 		else if (is_dc42) off = 84;
 		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
 		g_wb_ok[index] = writable;
-		if (off == 0) return IIGS_PASSTHRU;   // raw .po/.hdv: generic path serves it
+		if (off == 0) {
+			// Keep the existing raw disk service on the original drives.
+			// New SmartPort units use the IIgs service for write-failure reporting.
+			if (index != 7 && index != 8) return IIGS_PASSTHRU;
+			*out_writable = writable;
+			return IIGS_HANDLED;
+		}
 
 		g_mode[index]    = 0;
 		g_hdr_off[index] = off;
@@ -332,7 +344,9 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 
 	size_t woz_sz = 0;
 	uint8_t *woz = build_woz(kind, order_525, raw, raw_len, &woz_sz);
-	free(raw);
+	// Never rebuild a NIB layout from a partially written backing track.
+	if (woz && iigs && wb_nib && wb_ok) g_nib_source[index] = raw;
+	else free(raw);
 	if (!woz) { reject("Could not convert this disk to WOZ."); return IIGS_REJECT; }
 
 	g_mode[index]    = 1;
@@ -454,9 +468,10 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	auto save = [&](int64_t offset, uint8_t *data, int length) {
 		bool saved = FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) &&
 		             FileWriteAdv(f, data, length) == length;
-		if (!saved && iigs && last_block()) {
+		if (!saved && iigs && !g_save_failed[disk]) {
 			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
 		}
+		if (iigs) g_save_failed[disk] = !saved;
 	};
 
 	if (g_wb_kind[disk] == 1) {
@@ -478,13 +493,12 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 				const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
 				if (!iigs) {
 					a2_dsk_track_to_nib(nibtrk, src, t);
-				} else if (!FileSeek(f, g_wb_off[disk] + offset, SEEK_SET) ||
-				           FileReadAdv(f, nibtrk, A2_NIB_TRACK_SIZE) != A2_NIB_TRACK_SIZE) {
-					if (last_block()) InfoMessage("Cannot read original NIB track. Check storage.", 5000, "Disk write failed");
-					return;
-				} else if (!a2_iigs_update_nib_track(nibtrk, src, t)) {
-					if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
-					return;
+				} else {
+					memcpy(nibtrk, g_nib_source[disk] + g_wb_off[disk] + offset, A2_NIB_TRACK_SIZE);
+					if (!a2_iigs_update_nib_track(nibtrk, src, t)) {
+						if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+						return;
+					}
 				}
 				save(offset, nibtrk, A2_NIB_TRACK_SIZE);
 			}
