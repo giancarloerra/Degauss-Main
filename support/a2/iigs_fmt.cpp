@@ -519,8 +519,12 @@ int a2_iigs_has_nib_sector(const uint8_t *nib, size_t size)
 	uint8_t data[A2_SECTOR_SIZE];
 	for (int i = 0; i < A2_TRACKS_525; ++i) {
 		int tr, sector, consumed;
-		if (parse_nib_sector(nib + i * A2_NIB_TRACK_SIZE, A2_NIB_TRACK_SIZE,
-		                     data, &tr, &sector, &consumed, i) && sector < A2_SECTORS_PER_TRACK) return 1;
+		const uint8_t *track = nib + i * A2_NIB_TRACK_SIZE;
+		for (int pos = 0; pos + 3 <= A2_NIB_TRACK_SIZE; ++pos) {
+			if (memcmp(track + pos, addr_prolog, 3)) continue;
+			if (parse_nib_sector(track + pos, A2_NIB_TRACK_SIZE - pos,
+			                     data, &tr, &sector, &consumed, i) && sector < A2_SECTORS_PER_TRACK) return 1;
+		}
 	}
 	return 0;
 }

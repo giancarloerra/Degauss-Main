@@ -329,6 +329,9 @@ static void test_ports() {
         assert(mount_disk(slot,"floppy.po",rw)==IIGS_REJECT);
         eject(slot);
     }
+    // A bad first address on every track must not hide the other 15 sectors.
+    for(size_t t=0;t<A2_TRACKS_525;++t) mislabeled[t*A2_NIB_TRACK_SIZE+58]^=1;
+    assert(a2_iigs_has_nib_sector(mislabeled.data(),mislabeled.size()));
     for (const char *path:{"disk.hdv","disk.po","disk.2mg"}) {
         if(!strcmp(path,"disk.2mg"))
             assert(twomg_build(sized.data(),sized.size(),blocks.data(),blocks.size(),1)==64+blocks.size());
