@@ -246,17 +246,27 @@ static void test_iigs_nib_layout() {
         assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
         assert(!warnings && a2_nib_to_dsk(dsk.data(),image.data()+start) && dsk[0]==72);
         assert(!memcmp(actual.data(),image.data(),start+70));
+        auto expect_unmodified = [&]() {
+            f=fopen(name,"wb"); assert(f);
+            assert(fwrite(actual.data(),1,actual.size(),f)==actual.size()); fclose(f);
+            assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);
+            warnings=0;
+            write_track(slot,false,0,72);
+            eject(slot);
+            f=fopen(name,"rb"); assert(f);
+            assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
+            assert(warnings==1 && image==actual);
+        };
         // A damaged source layout must not be replaced with a fresh template.
         actual[start+58]^=1;
-        f=fopen(name,"wb"); assert(f);
-        assert(fwrite(actual.data(),1,actual.size(),f)==actual.size()); fclose(f);
-        assert(mount_disk(slot,name,rw)==IIGS_HANDLED && rw);
-        warnings=0;
-        write_track(slot,false,0,72);
-        eject(slot);
-        f=fopen(name,"rb"); assert(f);
-        assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
-        assert(warnings==1 && image==actual);
+        expect_unmodified();
+        // A 20-byte gap fits 17 records without truncating the WOZ bitstream.
+        // A save must never update just the first copy of sector zero.
+        memset(actual.data()+start,0xff,A2_NIB_TRACK_SIZE);
+        for(int i=0;i<17;++i)
+            memcpy(actual.data()+start+i*388,nib.data()+(i%16)*416+28,388);
+        assert(a2_nib_to_dsk(dsk.data(),actual.data()+start) && dsk[0]==0);
+        expect_unmodified();
     }
 }
 static void test_iigs_525_checksums() {

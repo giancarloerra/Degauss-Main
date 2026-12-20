@@ -512,20 +512,24 @@ static int nib_track_to_dsk_track(const uint8_t *nt, uint8_t *dt, int expected_t
 	return got;
 }
 
+static bool iigs_track_has_sector(const uint8_t *track, int pos, int expected_track)
+{
+	uint8_t data[A2_SECTOR_SIZE];
+	for (; pos + 3 <= A2_NIB_TRACK_SIZE; ++pos) {
+		int tr, sector, consumed;
+		if (memcmp(track + pos, addr_prolog, 3)) continue;
+		if (parse_nib_sector(track + pos, A2_NIB_TRACK_SIZE - pos,
+		                     data, &tr, &sector, &consumed, expected_track) && sector < A2_SECTORS_PER_TRACK) return true;
+	}
+	return false;
+}
+
 // An unheadered 455-block disk may be a NIB renamed with a raw-image suffix.
 int a2_iigs_has_nib_sector(const uint8_t *nib, size_t size)
 {
 	if (size != A2_NIB_IMAGE_SIZE) return 0;
-	uint8_t data[A2_SECTOR_SIZE];
-	for (int i = 0; i < A2_TRACKS_525; ++i) {
-		int tr, sector, consumed;
-		const uint8_t *track = nib + i * A2_NIB_TRACK_SIZE;
-		for (int pos = 0; pos + 3 <= A2_NIB_TRACK_SIZE; ++pos) {
-			if (memcmp(track + pos, addr_prolog, 3)) continue;
-			if (parse_nib_sector(track + pos, A2_NIB_TRACK_SIZE - pos,
-			                     data, &tr, &sector, &consumed, i) && sector < A2_SECTORS_PER_TRACK) return 1;
-		}
-	}
+	for (int i = 0; i < A2_TRACKS_525; ++i)
+		if (iigs_track_has_sector(nib + i * A2_NIB_TRACK_SIZE, 0, i)) return 1;
 	return 0;
 }
 
@@ -568,7 +572,8 @@ int a2_iigs_update_nib_track(uint8_t *nt, const uint8_t *dt, int track)
 		const uint8_t *src = dt + DOS_PHYSICAL[s] * A2_SECTOR_SIZE;
 		if (memcmp(sec, src, A2_SECTOR_SIZE)) nibbilize(src, nt + pos - DATA_LEN - 1);
 	}
-	return 1;
+	// A valid record after all 16 sectors is another copy of one we updated.
+	return !iigs_track_has_sector(nt, pos, track);
 }
 
 // ===========================================================================
