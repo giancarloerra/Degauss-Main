@@ -2089,6 +2089,7 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 	int img_type = 0; // disk image type (for C128 core): bit 0=dual sided, 1=raw GCR supported, 2=raw MFM supported, 3=high density
 
 	sd_image_cangrow[index] = (pre != 0);
+	if (sd_image_service[index] == iigs_sd_service && is_iigs()) iigs_unmount(index);
 	sd_image_service[index] = nullptr;
 	st_fdd_unmount(index);
 	if (len)

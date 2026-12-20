@@ -69,6 +69,14 @@ write_test = r"""
 static fileTYPE slots[16];
 static const uint8_t *transfer;
 static int warnings;
+// A real file limit produces the short write. Fail only the 181-byte
+// restoration, then allow normal writes without remounting the floppy.
+static bool fail_restore;
+extern "C" ssize_t __real_pwrite64(int, const void *, size_t, off64_t);
+extern "C" ssize_t __wrap_pwrite64(int fd, const void *p, size_t n, off64_t offset) {
+    if(fail_restore && n==181) { errno=EIO; return -1; }
+    return __real_pwrite64(fd,p,n,offset);
+}
 fileTYPE::fileTYPE() : filp(nullptr), mode(0), type(0), zip(nullptr), size(0), offset(0) {}
 fileTYPE::~fileTYPE() { if (filp) fclose(filp); }
 fileTYPE *get_image(int i) {return &slots[i];}
@@ -221,8 +229,18 @@ static void test_iigs_nib_layout() {
         f=fopen(name,"rb"); assert(f);
         assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
         assert(image==actual); // safe to eject immediately after the failed save
+        assert(!g_nib_recovery[slot][0]);
+        assert(!setrlimit(RLIMIT_FSIZE,&limited));
+        signal(SIGXFSZ,SIG_IGN);
+        fail_restore=true;
+        write_track(slot,false,0,51);
+        fail_restore=false;
+        assert(!setrlimit(RLIMIT_FSIZE,&original));
+        signal(SIGXFSZ,handler);
+        assert(g_nib_recovery[slot][0]);
         warnings=0;
         write_track(slot,false,0,72);
+        assert(!g_nib_recovery[slot][0]);
         eject(slot);
         f=fopen(name,"rb"); assert(f);
         assert(fread(image.data(),1,image.size(),f)==image.size()); fclose(f);
@@ -500,6 +518,6 @@ int main() {
 with tempfile.TemporaryDirectory() as folder:
     binary = Path(folder) / "writeback"
     subprocess.run(["c++", "-std=gnu++17", "-Wall", "-Wextra", "-Werror", "-I", str(root),
-                    "-x", "c++", "-", str(root / "support/a2/iigs_fmt.cpp"), "-o", binary],
+                    "-Wl,--wrap=pwrite64", "-x", "c++", "-", str(root / "support/a2/iigs_fmt.cpp"), "-o", binary],
                    input=write_test, text=True, check=True)
     subprocess.run([binary], cwd=folder, check=True)

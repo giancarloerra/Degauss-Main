@@ -30,6 +30,8 @@ static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
 static int        g_wb_order[16] = {};  // 5.25 source order: 0 = DOS, 1 = ProDOS
 static int        g_wb_nib[16]   = {};  // 5.25 source is NIB (.nib / 2MG fmt 2): persist 6656B/track
+// Only a failed short-write rollback can invalidate the layout needed for retry.
+static uint8_t   *g_nib_recovery[16][A2_TRACKS_525] = {};
 
 static int eqi(const char *a, const char *b) { return a && b && !strcasecmp(a, b); }
 
@@ -81,6 +83,10 @@ void iigs_unmount(int index)
 {
 	if (index < 0 || index >= 16) return;
 	if (g_woz[index]) { free(g_woz[index]); g_woz[index] = NULL; }
+	for (auto &track : g_nib_recovery[index]) {
+		free(track);
+		track = nullptr;
+	}
 	g_woz_sz[index] = 0;
 	g_hdr_off[index] = 0;
 	g_mode[index] = 0;
@@ -478,13 +484,15 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 		// IIgs writes a decoded track. A short write must not leave a
 		// partially updated track on eject. Preserve the overwritten prefix.
 		static uint8_t before[A2_NIB_TRACK_SIZE];
+		if (sectors && t >= A2_TRACKS_525) return;
+		auto recovery = sectors ? &g_nib_recovery[disk][t] : nullptr;
 		const int fd = f->filp ? fileno(f->filp) : -1;
 		ssize_t written = -1;
 		if (fd >= 0 && length > 0 && length <= (int)sizeof(before) &&
 		    pread64(fd, before, length, offset) == length) {
 			// Reuse the track read for rollback to retain NIB addresses and gaps.
 			if (sectors) {
-				memcpy(data, before, length);
+				memcpy(data, *recovery ? *recovery : before, length);
 				if (!a2_iigs_update_nib_track(data, sectors, t)) {
 					if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
 					return;
@@ -493,7 +501,14 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 			written = pwrite64(fd, data, length, offset);
 		}
 		if (written > 0 && written < length && pwrite64(fd, before, written, offset) != written) {
+			if (recovery && !*recovery) {
+				*recovery = (uint8_t *)malloc(length);
+				if (*recovery) memcpy(*recovery, before, length);
+			}
 			InfoMessage("Could not restore the floppy track. Check the disk image.", 5000, "Disk write failed");
+		} else if (written == length && recovery) {
+			free(*recovery);
+			*recovery = nullptr;
 		} else if (written != length && !g_save_failed[disk]) {
 			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
 		}
