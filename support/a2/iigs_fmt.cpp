@@ -162,17 +162,26 @@ size_t dc42_build(uint8_t *out, size_t out_cap, const uint8_t *payload,
 // ===========================================================================
 int woz_disk_type(const uint8_t *buf, size_t size)
 {
+	return iigs_woz_info(buf, size, NULL);
+}
+
+int iigs_woz_info(const uint8_t *buf, size_t size, int *write_protected)
+{
+	if (write_protected) *write_protected = 0;
 	if (size < 12) return -1;
 	if (memcmp(buf, "WOZ1", 4) != 0 && memcmp(buf, "WOZ2", 4) != 0) return -1;
 
 	// Walk chunks looking for INFO; disk type is INFO data byte +1.
 	size_t pos = 12;
-	while (pos + 8 <= size) {
+	while (size - pos >= 8) {
 		uint32_t csize = rd_le32(buf + pos + 4);
 		if (memcmp(buf + pos, "INFO", 4) == 0) {
-			if (pos + 8 + 2 <= size) return buf[pos + 8 + 1];
-			return -1;
+			if (size - pos < 10) return -1;
+			if (write_protected && csize >= 3 && size - pos >= 11)
+				*write_protected = buf[pos + 10] != 0;
+			return buf[pos + 9];
 		}
+		if (csize > size - pos - 8) return -1;
 		pos += 8 + csize;
 	}
 	return -1;

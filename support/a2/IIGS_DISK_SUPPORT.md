@@ -322,8 +322,12 @@ back to the source `.dsk`/`.po` — the same model as the live `a2_writeNib2Dsk`
   unwritten blocks of an in-progress track still hold valid prior data, so partial-track
   writes converge correctly. NIB sources (bare `.nib` and 2MG `format == 2`) are writable
   too: IIgs writes update changed data fields in a copy of the original 6656-byte track
-  at `t*6656` (+ 2MG `data_offset`). Both tracks must supply 16 distinct sectors with
-  valid address and data checksums. An unreadable source track is not reformatted.
+  at `t*6656` (+ 2MG `data_offset`). A writable mount does not guarantee that
+  every NIB track can be saved. The source must have exactly 16 valid sectors,
+  one per address. Extra copies, even after all 16, are rejected rather than
+  overwritten. The incoming track must decode all 16 sectors. Blocks may split
+  a sector, so an incomplete decode is reported on the last block, a change of
+  track or eject, not immediately if the transfer stops early.
   DC42 sources remain read-only (stale-checksum).
 
 ---

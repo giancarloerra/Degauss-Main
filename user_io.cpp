@@ -2169,6 +2169,7 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 				{
 					int iigs_w = writable;
 					int r = iigs_mount(index, name, &sd_image[index], &iigs_w);
+					if (r == IIGS_PASSTHRU && !iigs_w) writable = 0;
 					if (r == IIGS_REJECT)
 					{
 						// Either IIgs drive in a pair can be the refused second writer.

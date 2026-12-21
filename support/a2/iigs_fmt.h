@@ -84,6 +84,7 @@ size_t dc42_build(uint8_t *out, size_t out_cap, const uint8_t *payload,
 // ---- WOZ ----
 // Returns INFO disk type: 1 = 5.25", 2 = 3.5", or -1 if not a WOZ file.
 int woz_disk_type(const uint8_t *buf, size_t size);
+int iigs_woz_info(const uint8_t *buf, size_t size, int *write_protected);
 // zlib-compatible CRC32 (poly 0xEDB88320), init 0.
 uint32_t woz_crc32(const uint8_t *data, size_t len);
 

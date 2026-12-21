@@ -229,7 +229,8 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 
 	const char *dot = strrchr(name, '.');
 	const char *ext = dot ? dot + 1 : NULL;
-	int wt     = woz_disk_type(head, hn);
+	int info_wp;
+	int wt = iigs_woz_info(head, hn, &info_wp);
 	// The 455-block NIB length is also a valid SmartPort volume size.
 	const bool is_nib = a2_core_kind() == 1 ? eqi(ext, "nib") : f->size == A2_NIB_IMAGE_SIZE;
 	TwoMG m;
@@ -257,7 +258,10 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			return IIGS_REJECT;
 		}
 		if (is_2mg && m.format != 1) { reject("This 2MG is DOS/NIB order; not a ProDOS hard-disk image."); return IIGS_REJECT; }
-		if (eqi(ext, "do")) { reject("DOS-order disk — load it in a 5.25\" drive, not a hard disk."); return IIGS_REJECT; }
+		if (eqi(ext, "do") && (!iigs || (!is_2mg && !is_dc42))) {
+			reject("DOS-order disk — load it in a 5.25\" drive, not a hard disk.");
+			return IIGS_REJECT;
+		}
 
 		int64_t off = 0;
 		if (is_2mg)       off = m.data_offset;
@@ -312,6 +316,10 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			return IIGS_HANDLED;
 		}
 
+		if (iigs && info_wp) {
+			*out_writable = 0;
+			return IIGS_PASSTHRU; // native WOZ; the core also enforces INFO protection
+		}
 		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
 		g_wb_ok[index] = writable;
 		return IIGS_PASSTHRU;   // native WOZ on a real file: serve directly

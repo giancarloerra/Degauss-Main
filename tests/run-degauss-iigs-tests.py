@@ -302,6 +302,26 @@ static void test_iigs_525_checksums() {
         eject(6);
     }
 }
+static void test_native_woz_protection() {
+    std::vector<uint8_t> raw(A2_35_IMAGE_SIZE), disk(2*1024*1024);
+    for(int slot:{2,3}) {
+        size_t n=slot==2 ? a2_po_to_woz35(disk.data(),disk.size(),raw.data())
+                        : a2_dsk_to_woz525(disk.data(),disk.size(),raw.data());
+        assert(n && !memcmp(disk.data()+12,"INFO",4));
+        for(bool protect:{true,false}) {
+            disk[22]=protect;
+            uint32_t crc=woz_crc32(disk.data()+12,n-12);
+            for(int i=0;i<4;++i) disk[8+i]=crc>>(8*i);
+            FILE *f=fopen("pair.woz","wb"); assert(f);
+            assert(fwrite(disk.data(),1,n,f)==n); fclose(f);
+            int rw;
+            assert(mount_disk(slot,"pair.woz",rw)==IIGS_PASSTHRU && rw==!protect);
+            assert(mount_disk(slot+3,"pair.woz",rw)==(protect?IIGS_PASSTHRU:IIGS_REJECT));
+            if(protect) assert(!rw);
+            eject(slot+3);eject(slot);
+        }
+    }
+}
 static void test_image_integrity() {
     int rw;
     std::vector<uint8_t> data(A2_35_IMAGE_SIZE), img(2*1024*1024);
@@ -372,6 +392,9 @@ static void test_ports() {
     fclose(legacy_file);
     assert(mount_disk(0,legacy,rw)==IIGS_HANDLED && slots[0].size==(int64_t)blocks.size());
     eject(0);
+    assert(!rename(legacy,"legacy.do"));
+    assert(mount_disk(7,"legacy.do",rw)==IIGS_HANDLED && slots[7].size==(int64_t)blocks.size());
+    eject(7);
     FILE *mis=fopen("floppy.po","wb"); assert(mis);
     assert(fwrite(mislabeled.data(),1,mislabeled.size(),mis)==mislabeled.size()); fclose(mis);
     for (int slot:{0,1,7,8}) {
@@ -470,6 +493,7 @@ static void test_ports() {
 int main() {
     test_apple_iie();
     test_iigs_nib_layout();
+    test_native_woz_protection();
     test_image_integrity();
     test_iigs_525_checksums();
     test_ports();
