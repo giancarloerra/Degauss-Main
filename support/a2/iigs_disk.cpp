@@ -25,6 +25,9 @@ static size_t     g_woz_sz[16]   = {};
 // Write permission for IIgs drives, including generic SmartPort images.
 static int        g_wb_ok[16]    = {};  // write-back supported (and file writable)
 static bool       g_save_failed[16] = {};
+// A sector can straddle two incoming blocks. Report an incomplete track
+// only when its transfer ends, another track starts, or the disk is ejected.
+static int        g_pending_track[16] = {}; // track + 1, or 0 when complete
 // Converted-floppy write-back descriptor (mode 1):
 static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
@@ -79,9 +82,17 @@ static void reject(const char *msg)
 	InfoMessage(msg, 5000, "Wrong disk for slot");
 }
 
+static void end_incomplete_track(int index)
+{
+	if (!g_pending_track[index]) return;
+	g_pending_track[index] = 0;
+	InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
+}
+
 void iigs_unmount(int index)
 {
 	if (index < 0 || index >= 16) return;
+	end_incomplete_track(index);
 	if (g_woz[index]) { free(g_woz[index]); g_woz[index] = NULL; }
 	for (auto &track : g_nib_recovery[index]) {
 		free(track);
@@ -241,7 +252,10 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			if (nib) { reject("NIB floppy detected. Use a 5.25\" drive."); return IIGS_REJECT; }
 		}
 		if (wt > 0)   { reject("Hard-disk slot needs a ProDOS block image, not a WOZ floppy."); return IIGS_REJECT; }
-		if (is_nib)   { reject("Hard-disk slot needs a ProDOS block image, not a .nib floppy."); return IIGS_REJECT; }
+		if (is_nib && (!iigs || (!is_2mg && !is_dc42))) {
+			reject("Hard-disk slot needs a ProDOS block image, not a .nib floppy.");
+			return IIGS_REJECT;
+		}
 		if (is_2mg && m.format != 1) { reject("This 2MG is DOS/NIB order; not a ProDOS hard-disk image."); return IIGS_REJECT; }
 		if (eqi(ext, "do")) { reject("DOS-order disk — load it in a 5.25\" drive, not a hard disk."); return IIGS_REJECT; }
 
@@ -461,6 +475,7 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	if (!g_wb_ok[disk]) return;
 
 	int t = a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba);
+	if (g_pending_track[disk] && g_pending_track[disk] != t + 1) end_incomplete_track(disk);
 	if (t < 0) return;   // header block (TMAP/TRKS dir) — nothing to persist
 
 	// A track arrives block by block. Never save stale sectors from a partial
@@ -470,9 +485,12 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	};
 	auto decoded = [&](int got, int expected) {
 		if (!iigs) return got > 0;  // retain Apple //e behaviour
-		if (got > 0 && got == expected) return true;
-		if (last_block())
-			InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
+		if (got > 0 && got == expected) {
+			g_pending_track[disk] = 0;
+			return true;
+		}
+		g_pending_track[disk] = t + 1;
+		if (last_block()) end_incomplete_track(disk);
 		return false;
 	};
 	auto save = [&](int64_t offset, uint8_t *data, int length, const uint8_t *sectors = nullptr) {
@@ -494,7 +512,8 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 			if (sectors) {
 				memcpy(data, *recovery ? *recovery : before, length);
 				if (!a2_iigs_update_nib_track(data, sectors, t)) {
-					if (last_block()) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+					if (!g_save_failed[disk]) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+					g_save_failed[disk] = true;
 					return;
 				}
 			}

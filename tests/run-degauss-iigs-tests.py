@@ -357,6 +357,21 @@ static void test_ports() {
     std::vector<uint8_t> sized(A2_NIB_IMAGE_SIZE), blocks(454*512);
     std::vector<uint8_t> plain(A2_525_IMAGE_SIZE), mislabeled(A2_NIB_IMAGE_SIZE);
     a2_dsk_to_nib(mislabeled.data(),plain.data());
+    // The same explicit SmartPort path may hold a genuine NIB (reject)
+    // or a ProDOS container with an unusual file name (honour its header).
+    const char *legacy="legacy.nib";
+    FILE *legacy_file=fopen(legacy,"wb"); assert(legacy_file);
+    assert(fwrite(mislabeled.data(),1,mislabeled.size(),legacy_file)==mislabeled.size());
+    fclose(legacy_file);
+    assert(mount_disk(0,legacy,rw)==IIGS_REJECT);
+    eject(0);
+    std::vector<uint8_t> renamed(64+blocks.size());
+    assert(twomg_build(renamed.data(),renamed.size(),blocks.data(),blocks.size(),1)==renamed.size());
+    legacy_file=fopen(legacy,"wb"); assert(legacy_file);
+    assert(fwrite(renamed.data(),1,renamed.size(),legacy_file)==renamed.size());
+    fclose(legacy_file);
+    assert(mount_disk(0,legacy,rw)==IIGS_HANDLED && slots[0].size==(int64_t)blocks.size());
+    eject(0);
     FILE *mis=fopen("floppy.po","wb"); assert(mis);
     assert(fwrite(mislabeled.data(),1,mislabeled.size(),mis)==mislabeled.size()); fclose(mis);
     for (int slot:{0,1,7,8}) {
@@ -478,7 +493,15 @@ int main() {
         write_track(a,big,0,23,name);
         write_track(b,big,0,31,other);
         assert(!warnings && byte_at(name,0)==23 && byte_at(other,0)==31);
+        // Stop part way through track zero. Its first two blocks no longer
+        // decode as a complete track. Warn once on eject, not during transfer.
+        uint8_t interrupted[512]={};
+        transfer=interrupted;
+        iigs_write(b,&slots[b],3,0);
+        iigs_write(b,&slots[b],4,0);
+        assert(!warnings);
         eject(a);eject(b);
+        assert(warnings==1 && byte_at(other,0)==31);
         assert(mount_disk(b,alias,rw)==IIGS_HANDLED && rw);
         assert(mount_disk(a,name,rw)==IIGS_REJECT);
         eject(a);
