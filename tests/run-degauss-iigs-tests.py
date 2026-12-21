@@ -503,10 +503,11 @@ int main() {
         assert(fread(after.data(),1,after.size(),f)==after.size()); fclose(f);
         assert(warnings==1 && before==after);
         warnings=0;
-        write_track(b,big,0,71,name);
+        // Retry the failed data, not the old contents restored above.
+        write_track(b,big,0,51,name);
         assert(!warnings);
         write_track(b,big,0,99,nullptr,false);
-        assert(warnings==1 && byte_at(name,0)==71);
+        assert(warnings==1 && byte_at(name,0)==51);
         eject(b);
         assert(mount_disk(b,name,rw)==IIGS_HANDLED && rw);
         warnings=0;
@@ -520,7 +521,7 @@ int main() {
         iigs_write(b,&slots[b],3,0);
         assert(warnings==1);
         write_track(b,big,0,17);
-        assert(warnings==1 && byte_at(name,0)==71);
+        assert(warnings==1 && byte_at(name,0)==51);
         eject(b);
     }
 }
