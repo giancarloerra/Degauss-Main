@@ -84,6 +84,7 @@ size_t dc42_build(uint8_t *out, size_t out_cap, const uint8_t *payload,
 // ---- WOZ ----
 // Returns INFO disk type: 1 = 5.25", 2 = 3.5", or -1 if not a WOZ file.
 int woz_disk_type(const uint8_t *buf, size_t size);
+int iigs_woz_info(const uint8_t *buf, size_t size, int *write_protected);
 // zlib-compatible CRC32 (poly 0xEDB88320), init 0.
 uint32_t woz_crc32(const uint8_t *data, size_t len);
 
@@ -107,12 +108,15 @@ void a2_dos_track_to_prodos(uint8_t *dst, const uint8_t *src);
 // dsk is 143360 bytes in DOS order; nib is 232960 bytes. Ported from the live
 // dsk2nib_lib.cpp path so encode/decode are exact inverses.
 void a2_dsk_to_nib(uint8_t *nib, const uint8_t *dsk);
+int  a2_iigs_has_nib_sector(const uint8_t *nib, size_t size);
 int  a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib);   // 1 if all tracks parsed
 
 // ---- 5.25" per-track nibble encode/decode (NIB write-back) ----
 // Re-encode a DOS-order track as canonical NIB; unchanged tracks remain byte-stable.
 void a2_dsk_track_to_nib(uint8_t *nibtrack, const uint8_t *dsktrack, int track);
 int  a2_nib_track_to_dsk(const uint8_t *nibtrack, uint8_t *dsktrack);
+// IIgs only: patch sector data on a scratch copy; discard it on failure.
+int a2_iigs_update_nib_track(uint8_t *nibtrack, const uint8_t *dsktrack, int track);
 
 // ---- 5.25" "easy WOZ" (DOS-order DSK <-> WOZ2) ----
 // Builds a fully-allocated standard-layout WOZ2 (all 35 tracks present) so the
@@ -137,6 +141,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_
                           int *base_block, int *block_count);
 // 5.25": decode one track into dsk (143360) at track*4096 (16 sectors, DOS order).
 int a2_woz525_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk);
+int a2_iigs_decode_525_for_write(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk);
 
 #ifdef __cplusplus
 }

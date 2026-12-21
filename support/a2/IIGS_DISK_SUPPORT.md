@@ -25,7 +25,7 @@ to one of the two native formats — without breaking copy protection on native 
 | Auto-routing | **Never.** A disk is only ever mounted in the slot the user picked, or blocked with guidance. No disk is ever silently moved. |
 | WOZ normalization | **No** — native `.woz` is served byte-for-byte (flat block I/O). Rewriting risks breaking copy protection. |
 | Converter architecture | **On-the-fly** per-LBA translation (the live `SD_TYPE_A2` pattern), **not** one-shot temp files. |
-| Converted-floppy write-back | **Implemented.** On each core write the affected WOZ track is decoded and persisted back to the source `.po/.dsk/.do/.2mg/.nib` (per-track; re-skewed to ProDOS where needed; NIB sources re-nibblized to a canonical track, persisted only when all 16 standard sectors decode). DC42 sources stay read-only. See `NIB_WRITE_SUPPORT.md`. |
+| Converted-floppy write-back | **Implemented.** On each core write the affected WOZ track is decoded and persisted back to the source `.po/.dsk/.do/.2mg/.nib` (per-track; re-skewed to ProDOS where needed). IIgs NIB writes preserve the original sector order, addresses and gaps. DC42 sources stay read-only. |
 | DiskCopy 4.2 (DC42) | **Demoted.** Mac-native format IIgs software essentially never ships as; kept only as a cheap `probeDC42()` content-detected fallback, no dedicated fixtures/effort (§10, §12). |
 | Dead code | Remove unused `dsk2nib()` from `DiskImage.cpp` (see §9). |
 
@@ -321,9 +321,13 @@ back to the source `.dsk`/`.po` — the same model as the live `a2_writeNib2Dsk`
   re-skewed DOS→ProDOS for `.po` 5.25 sources. Persisted per-write (survives no clean eject);
   unwritten blocks of an in-progress track still hold valid prior data, so partial-track
   writes converge correctly. NIB sources (bare `.nib` and 2MG `format == 2`) are writable
-  too: the decoded track is re-nibblized to a canonical 6656-byte track and written at
-  `t*6656` (+ 2MG `data_offset`); persistence is guarded on a full 16/16-sector decode so
-  non-standard/protected tracks are never canonicalized (see `NIB_WRITE_SUPPORT.md`).
+  too: IIgs writes update changed data fields in a copy of the original 6656-byte track
+  at `t*6656` (+ 2MG `data_offset`). A writable mount does not guarantee that
+  every NIB track can be saved. The source must have exactly 16 valid sectors,
+  one per address. Extra copies, even after all 16, are rejected rather than
+  overwritten. The incoming track must decode all 16 sectors. Blocks may split
+  a sector, so an incomplete decode is reported on the last block, a change of
+  track or eject, not immediately if the transfer stops early.
   DC42 sources remain read-only (stale-checksum).
 
 ---

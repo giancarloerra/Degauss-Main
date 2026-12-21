@@ -1196,7 +1196,11 @@ static bool degauss_validate_mask_path(const char *path)
 				if (*end != ',') return false;
 				part = end + 1;
 			}
-			else if (*end) return false;
+			else
+			{
+				while (IS_WHITESPACE(*end)) end++;
+				if (*end) return false;
+			}
 		}
 		if (++row == height)
 		{

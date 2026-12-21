@@ -35,6 +35,8 @@ image_index = source[source.index('store_name = 0;', image_at):source.index('sub
 reject_start = source.index('\t\t// F/S option not found -> deactivate mgl.')
 reject_end = source.index('\n\t\t}\n', reject_start) + len('\n\t\t}\n')
 rejection = source[reject_start:reject_end]
+chd_start = source.index('if (!strcasestr(ext, "CHD")', image_at)
+append_chd = source[chd_start:source.index('int num = ScanDirectory(', chd_start)]
 test = r'''
 #include <cassert>
 #include <cstdint>
@@ -152,6 +154,18 @@ REJECTION
     return continued;
 }
 int main() {
+    // Only the PC/AT floppy and VHD rows must not gain a CD extension.
+    for(bool at : {true, false}) {
+        rows = {at ? "PCAT286" : "ao486"};
+        for (int ioctl_index = 0; ioctl_index < 6; ++ioctl_index) {
+            char ext[24], fs_pFileExt[24];
+            strcpy(ext,ioctl_index<2 ? "IMGIMAVFD" : "VHD");
+            strcpy(fs_pFileExt,ext);
+            APPEND_CHD
+            assert((strstr(ext,"CHD") != nullptr) == (!at || ioctl_index>=4));
+            assert(!strcmp(ext,fs_pFileExt));
+        }
+    }
     // The same disk row is hidden from the menu and normal MGLs, but an MRA
     // which explicitly requests it can load it even on a different page.
     rows = {"Core", "", "P2,Drives;", "H2P2SC3,IMG,Media;"};
@@ -349,6 +363,7 @@ for marker, snippet in (
     ('MENU_ACTIONS', menu_actions), ('LOOKUP', lookup),
     ('FILE_INDEX', file_index), ('IMAGE_INDEX', image_index),
     ('REJECTION', rejection),
+    ('APPEND_CHD', append_chd),
 ):
     test = test.replace(marker, snippet)
 with tempfile.TemporaryDirectory(prefix='degauss-mgl-pages-') as tmp:
@@ -358,3 +373,68 @@ with tempfile.TemporaryDirectory(prefix='degauss-mgl-pages-') as tmp:
     subprocess.run(['c++', '-std=c++14', '-Wall', '-Wextra', '-Werror', str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print('MGL page resolver: passed')
+
+# Resets must track the mounted disk and clear presence when it disappears.
+x86 = (root / "support/x86/x86.cpp").read_text()
+lookup = x86.index("struct hddInfo* FindHDDInfoBySize")
+geometry = r"""
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <unistd.h>
+#include <fcntl.h>
+#include <initializer_list>
+static bool xt;
+static bool is_pcxt() {return xt;}
+static bool is_pcat286() {return !xt;}
+static const char *cdrom_parse(int,char*) {return nullptr;}
+struct Image { uint64_t size; };
+static Image ide_image[4];
+static int sectors, heads;
+static bool present;
+static int ide_img_mount(Image *image,const char *path,int) {
+    FILE *f=fopen(path,"rb");
+    if(!f) { image->size=0; return 0; }
+    assert(!fseek(f,0,SEEK_END));
+    image->size=ftell(f);
+    fclose(f);
+    return 1;
+}
+static void ide_img_set(int,Image *image,int,int s=0,int h=0) {
+    present=image!=nullptr;
+    sectors=s;
+    heads=h;
+}
+""" + x86[x86.index("unsigned int hdd_table"):x86.index("typedef struct",x86.index("struct hddInfo hddInfos"))] + x86[lookup:x86.index("\n}",lookup)+2] + x86[x86.index("static void hdd_set("):x86.index("static uint8_t bin2bcd")] + """
+int main() {
+    char name[]="disk.vhd";
+    for(bool pcxt:{true,false}) {
+        xt=pcxt;
+        FILE *f=fopen(name,"wb");
+        assert(f && !ftruncate(fileno(f),306*4*17*512));
+        int fd=fileno(f);
+        fclose(f);
+        for(int i=0;i<3;i++) {
+            sectors=heads=0;
+            hdd_set(0,name);
+            assert(present && sectors==17 && heads==4);
+            int probe=open(name,O_RDONLY);
+            assert(probe==fd);
+            close(probe);
+        }
+        assert(!unlink(name));
+        hdd_set(0,name);
+        assert(!present);
+        f=fopen(name,"wb");
+        assert(f && !ftruncate(fileno(f),257*512));
+        fclose(f);
+        hdd_set(0,name);
+        assert(present && sectors==63 && heads==16);
+    }
+}
+"""
+with tempfile.TemporaryDirectory() as folder:
+    binary = Path(folder) / "geometry"
+    subprocess.run(["c++","-std=c++17","-x","c++","-","-o",binary],input=geometry,text=True,check=True)
+    subprocess.run([binary],cwd=folder,check=True)

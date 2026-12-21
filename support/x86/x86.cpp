@@ -489,39 +489,22 @@ static void hdd_set(int num, char* filename)
 	}
 
 	if(!present && vhd) present = ide_img_mount(&ide_image[num], filename, 1);
-	if (!cd && (is_pcxt() || is_pcat286()))
+	if (present && !cd && (is_pcxt() || is_pcat286()))
 	{
-		FILE* fd;
-		uint64_t size;
-		struct hddInfo* hdd_fi;
-
-		const char* path = getFullPath(filename);
-		fd = fopen(path, "r");
-		if (fd)
+		// Use the mounted image, not a second open of its path.
+		const uint64_t size = ide_image[num].size;
+		if (auto *info = FindHDDInfoBySize(size))
 		{
-			fseek(fd, 0L, SEEK_END);
-			size = ftello64(fd);
-			if ((hdd_fi = FindHDDInfoBySize(size)))
-			{
-				ide_img_set(num, present ? &ide_image[num] : 0, cd, hdd_fi->sectors, hdd_fi->heads);
-			}
-			else
-			{
-				if (size > 8455200768ULL) // 16383 cylinders * 16 heads * 63 sectors * 512 bytes per sector (Max. CHS)
-				{
-					ide_img_set(num, present ? &ide_image[num] : 0, cd);
-				}
-				else
-				{
-					ide_img_set(num, present ? &ide_image[num] : 0, cd, 63, 16);
-				}
-			}
+			ide_img_set(num, &ide_image[num], cd, info->sectors, info->heads);
+			return;
+		}
+		if (size <= 8455200768ULL) // 16383 cylinders * 16 heads * 63 sectors * 512 bytes per sector (Max. CHS)
+		{
+			ide_img_set(num, &ide_image[num], cd, 63, 16);
+			return;
 		}
 	}
-	else
-	{
-		ide_img_set(num, present ? &ide_image[num] : 0, cd);
-	}
+	ide_img_set(num, present ? &ide_image[num] : 0, cd);
 }
 
 static uint8_t bin2bcd(unsigned val)

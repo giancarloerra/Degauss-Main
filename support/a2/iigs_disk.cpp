@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../../file_io.h"
 #include "../../user_io.h"
@@ -20,12 +22,19 @@ static int        g_mode[16]    = {};
 static int64_t    g_hdr_off[16]  = {};
 static uint8_t   *g_woz[16]      = {};
 static size_t     g_woz_sz[16]   = {};
-// Converted-floppy write-back descriptor (mode 1):
+// Write permission for IIgs drives, including generic SmartPort images.
 static int        g_wb_ok[16]    = {};  // write-back supported (and file writable)
+static bool       g_save_failed[16] = {};
+// A sector can straddle two incoming blocks. Report an incomplete track
+// only when its transfer ends, another track starts, or the disk is ejected.
+static int        g_pending_track[16] = {}; // track + 1, or 0 when complete
+// Converted-floppy write-back descriptor (mode 1):
 static int        g_wb_kind[16]  = {};  // 1 = 3.5", 2 = 5.25"
 static int64_t    g_wb_off[16]   = {};  // header offset within the source file
 static int        g_wb_order[16] = {};  // 5.25 source order: 0 = DOS, 1 = ProDOS
 static int        g_wb_nib[16]   = {};  // 5.25 source is NIB (.nib / 2MG fmt 2): persist 6656B/track
+// Only a failed short-write rollback can invalidate the layout needed for retry.
+static uint8_t   *g_nib_recovery[16][A2_TRACKS_525] = {};
 
 static int eqi(const char *a, const char *b) { return a && b && !strcasecmp(a, b); }
 
@@ -40,7 +49,7 @@ static int a2_core_kind(void)
 }
 
 // Slot kinds: 0 = hard disk; 1 = 3.5"; 2 = 5.25". -1 = not a slot we handle.
-//   Apple IIgs (Apple-IIgs.sv, VDNUM=4): S0,S1 = hard disk; S2 = 3.5"; S3 = 5.25".
+// IIgs: S0/S1/S7/S8 SmartPort, S2/S5 3.5", S3/S6 5.25". S4 is BRAM.
 //   Apple //e  (Apple-II.sv,   VDNUM=3): S0,S2 = 5.25" (Disk II drives 1/2); S1 = hard disk.
 // The //e core's Disk II is the same WOZ engine as the IIgs's, so its floppy
 // slots get the same treatment: native WOZ passed through, everything else
@@ -49,9 +58,9 @@ static int slot_kind(int index)
 {
 	switch (a2_core_kind()) {
 	case 1:
-		if (index == 0 || index == 1) return 0;  // HDD
-		if (index == 2) return 1;                 // 3.5"
-		if (index == 3) return 2;                 // 5.25"
+		if (index == 0 || index == 1 || index == 7 || index == 8) return 0;
+		if (index == 2 || index == 5) return 1;
+		if (index == 3 || index == 6) return 2;
 		return -1;
 	case 2:
 		if (index == 1) return 0;                 // HDD (slot 7)
@@ -73,14 +82,27 @@ static void reject(const char *msg)
 	InfoMessage(msg, 5000, "Wrong disk for slot");
 }
 
+static void end_incomplete_track(int index)
+{
+	if (!g_pending_track[index]) return;
+	g_pending_track[index] = 0;
+	InfoMessage("Floppy track could not be decoded. Changes not saved.", 5000, "Disk write failed");
+}
+
 void iigs_unmount(int index)
 {
 	if (index < 0 || index >= 16) return;
+	end_incomplete_track(index);
 	if (g_woz[index]) { free(g_woz[index]); g_woz[index] = NULL; }
+	for (auto &track : g_nib_recovery[index]) {
+		free(track);
+		track = nullptr;
+	}
 	g_woz_sz[index] = 0;
 	g_hdr_off[index] = 0;
 	g_mode[index] = 0;
 	g_wb_ok[index] = 0;
+	g_save_failed[index] = false;
 	g_wb_kind[index] = 0;
 	g_wb_off[index] = 0;
 	g_wb_order[index] = 0;
@@ -169,6 +191,27 @@ static uint8_t *build_woz(int kind, A2SectorOrder order_525,
 	return woz;
 }
 
+// A converted floppy saves a whole decoded track. A second writer, even a
+// SmartPort unit with another name for the same file, would lose updates.
+static bool iigs_writer_available(int index, fileTYPE *f)
+{
+	for (int i = 0; i < 9; ++i) {
+		if (i == index || !g_wb_ok[i]) continue;
+		FILE *other = get_image(i)->filp;
+		if (!other) continue; // ejected
+		struct stat a, b;
+		if (!f->filp || fstat(fileno(f->filp), &a) || fstat(fileno(other), &b)) {
+			reject("Could not check the mounted disk images.");
+			return false;
+		}
+		if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+			reject("This disk is already mounted in another drive.");
+			return false;
+		}
+	}
+	return true;
+}
+
 int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 {
 	if (!iigs_is_core()) return IIGS_PASSTHRU;
@@ -186,28 +229,58 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 
 	const char *dot = strrchr(name, '.');
 	const char *ext = dot ? dot + 1 : NULL;
-	int wt     = woz_disk_type(head, hn);
-	int is_nib = (f->size == A2_NIB_IMAGE_SIZE);
+	int info_wp;
+	int wt = iigs_woz_info(head, hn, &info_wp);
+	// The 455-block NIB length is also a valid SmartPort volume size.
+	const bool is_nib = a2_core_kind() == 1 ? eqi(ext, "nib") : f->size == A2_NIB_IMAGE_SIZE;
 	TwoMG m;
 	int is_2mg = twomg_parse(head, f->size, &m);
-	int is_dc42 = dc42_probe(head, f->size);
+	DC42 dc;
+	int is_dc42 = dc42_parse(head, f->size, &dc);
+	const bool iigs = a2_core_kind() == 1;
+	// DiskCopy headers carry a data checksum that block writes cannot maintain.
+	const bool writable = iigs ? (*out_writable && !f->zip && !(is_2mg && m.write_protected) && !is_dc42)
+	                           : FileCanWrite(name);
 
 	if (kind == 0) {
 		// ----- hard-disk slot: permissive (any ProDOS-order block image) -----
+		if (iigs && !is_2mg && !is_dc42 && !is_nib && wt <= 0 && f->size == A2_NIB_IMAGE_SIZE) {
+			size_t size = 0;
+			uint8_t *raw = read_all(f, &size);
+			if (!raw) { reject("Could not read the disk image."); return IIGS_REJECT; }
+			bool nib = a2_iigs_has_nib_sector(raw, size);
+			free(raw);
+			if (nib) { reject("NIB floppy detected. Use a 5.25\" drive."); return IIGS_REJECT; }
+		}
 		if (wt > 0)   { reject("Hard-disk slot needs a ProDOS block image, not a WOZ floppy."); return IIGS_REJECT; }
-		if (is_nib)   { reject("Hard-disk slot needs a ProDOS block image, not a .nib floppy."); return IIGS_REJECT; }
+		if (is_nib && (!iigs || (!is_2mg && !is_dc42))) {
+			reject("Hard-disk slot needs a ProDOS block image, not a .nib floppy.");
+			return IIGS_REJECT;
+		}
 		if (is_2mg && m.format != 1) { reject("This 2MG is DOS/NIB order; not a ProDOS hard-disk image."); return IIGS_REJECT; }
-		if (eqi(ext, "do")) { reject("DOS-order disk — load it in a 5.25\" drive, not a hard disk."); return IIGS_REJECT; }
+		if (eqi(ext, "do") && (!iigs || (!is_2mg && !is_dc42))) {
+			reject("DOS-order disk — load it in a 5.25\" drive, not a hard disk.");
+			return IIGS_REJECT;
+		}
 
 		int64_t off = 0;
 		if (is_2mg)       off = m.data_offset;
 		else if (is_dc42) off = 84;
-		if (off == 0) return IIGS_PASSTHRU;   // raw .po/.hdv: generic path serves it
+		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		g_wb_ok[index] = writable;
+		if (off == 0) {
+			// Keep the existing raw disk service on the original drives.
+			// New SmartPort units use the IIgs service for write-failure reporting.
+			if (index != 7 && index != 8) return IIGS_PASSTHRU;
+			*out_writable = writable;
+			return IIGS_HANDLED;
+		}
 
 		g_mode[index]    = 0;
 		g_hdr_off[index] = off;
-		if (f->size > off) f->size -= off;     // core sees the payload size
-		*out_writable = FileCanWrite(name);
+		if (iigs) f->size = is_2mg ? m.data_len : dc.data_size;
+		else if (f->size > off) f->size -= off; // preserve the Apple //e disk layout
+		*out_writable = writable;
 		printf("IIgs: HDD slot %d, header offset %lld, payload %lld bytes\n",
 		       index, (long long)off, (long long)f->size);
 		return IIGS_HANDLED;
@@ -243,6 +316,12 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			return IIGS_HANDLED;
 		}
 
+		if (iigs && info_wp) {
+			*out_writable = 0;
+			return IIGS_PASSTHRU; // native WOZ; the core also enforces INFO protection
+		}
+		if (iigs && writable && !iigs_writer_available(index, f)) return IIGS_REJECT;
+		g_wb_ok[index] = writable;
 		return IIGS_PASSTHRU;   // native WOZ on a real file: serve directly
 	}
 
@@ -291,7 +370,11 @@ int iigs_mount(int index, const char *name, fileTYPE *f, int *out_writable)
 			       order_525 == A2_ORDER_PRODOS ? "ProDOS" : "DOS");
 		}
 	}
-	if (!FileCanWrite(name)) wb_ok = 0;
+	if (!writable) wb_ok = 0;
+	if (iigs && wb_ok && !iigs_writer_available(index, f)) {
+		free(raw);
+		return IIGS_REJECT;
+	}
 
 	size_t woz_sz = 0;
 	uint8_t *woz = build_woz(kind, order_525, raw, raw_len, &woz_sz);
@@ -323,6 +406,14 @@ int iigs_sd_service(int disk, fileTYPE *f, int op, uint64_t lba, int sz, int ack
 	return 1;
 }
 
+// Bound translated I/O to the payload even when the final sector is short.
+static int payload_bytes(const fileTYPE *f, uint64_t lba, int requested)
+{
+	if (f->size <= 0 || lba > ((uint64_t)f->size - 1) / 512) return 0;
+	int64_t remaining = f->size - (int64_t)(lba * 512);
+	return remaining < requested ? (int)remaining : requested;
+}
+
 void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 {
 	// Serve the whole request, as the generic SD path does: the IIgs WOZ
@@ -342,8 +433,10 @@ void iigs_read(int disk, fileTYPE *f, uint64_t lba, uint32_t blks, int ack)
 			memcpy(buf, g_woz[disk] + off, n < sz ? (size_t)n : sz);
 		}
 	} else {
-		if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
-			int r = FileReadAdv(f, buf, sz);
+		const int bytes = a2_core_kind() == 1 ? payload_bytes(f, lba, sz) : (int)sz;
+		if (bytes &&
+		    FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET)) {
+			int r = FileReadAdv(f, buf, bytes);
 			if (r < 0) memset(buf, 0, sz);
 		}
 	}
@@ -361,10 +454,25 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	spi_block_read(chunk, user_io_get_width(), 512);
 	DisableIO();
 
+	const bool iigs = a2_core_kind() == 1;
+	if (iigs && !g_wb_ok[disk]) return;
 	if (g_mode[disk] == 0) {
-		// Hard disk: write straight back to the file at the header offset.
-		if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET))
-			FileWriteAdv(f, chunk, 512);
+		if (!iigs) {
+			// The Apple //e uses the original direct offset service.
+			if (FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET))
+				FileWriteAdv(f, chunk, 512);
+			return;
+		}
+		// The translated offset includes a header. FileWriteAdv can refresh
+		// f->size from the host file, including metadata after the payload.
+		const int64_t length = f->size;
+		const int bytes = payload_bytes(f, lba, 512);
+		if (!bytes) return;
+		if (!FileSeek(f, (int64_t)(lba * 512 + g_hdr_off[disk]), SEEK_SET) ||
+		    FileWriteAdv(f, chunk, bytes) != bytes) {
+			InfoMessage("Could not write the disk image. Check storage.", 5000, "Disk write failed");
+		}
+		f->size = length;
 		return;
 	}
 
@@ -375,37 +483,92 @@ void iigs_write(int disk, fileTYPE *f, uint64_t lba, int ack)
 	if (!g_wb_ok[disk]) return;
 
 	int t = a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba);
+	if (g_pending_track[disk] && g_pending_track[disk] != t + 1) end_incomplete_track(disk);
 	if (t < 0) return;   // header block (TMAP/TRKS dir) — nothing to persist
+
+	// A track arrives block by block. Never save stale sectors from a partial
+	// decode. Each save covers the whole track: only the final result persists.
+	auto last_block = [&]() {
+		return a2_woz_track_for_lba(g_woz[disk], g_woz_sz[disk], (uint32_t)lba + 1) != t;
+	};
+	auto decoded = [&](int got, int expected) {
+		if (!iigs) return got > 0;  // retain Apple //e behaviour
+		if (got > 0 && got == expected) {
+			g_pending_track[disk] = 0;
+			return true;
+		}
+		g_pending_track[disk] = t + 1;
+		if (last_block()) end_incomplete_track(disk);
+		return false;
+	};
+	auto save = [&](int64_t offset, uint8_t *data, int length, const uint8_t *sectors = nullptr) {
+		offset += g_wb_off[disk];
+		if (!iigs) {
+			if (FileSeek(f, offset, SEEK_SET)) FileWriteAdv(f, data, length);
+			return;
+		}
+		// IIgs writes a decoded track. A short write must not leave a
+		// partially updated track on eject. Preserve the overwritten prefix.
+		static uint8_t before[A2_NIB_TRACK_SIZE];
+		if (sectors && t >= A2_TRACKS_525) return;
+		auto recovery = sectors ? &g_nib_recovery[disk][t] : nullptr;
+		const int fd = f->filp ? fileno(f->filp) : -1;
+		ssize_t written = -1;
+		if (fd >= 0 && length > 0 && length <= (int)sizeof(before) &&
+		    pread64(fd, before, length, offset) == length) {
+			// Reuse the track read for rollback to retain NIB addresses and gaps.
+			if (sectors) {
+				memcpy(data, *recovery ? *recovery : before, length);
+				if (!a2_iigs_update_nib_track(data, sectors, t)) {
+					if (!g_save_failed[disk]) InfoMessage("Cannot preserve the NIB track layout. Changes not saved.", 5000, "Disk write failed");
+					g_save_failed[disk] = true;
+					return;
+				}
+			}
+			written = pwrite64(fd, data, length, offset);
+		}
+		if (written > 0 && written < length && pwrite64(fd, before, written, offset) != written) {
+			if (recovery && !*recovery) {
+				*recovery = (uint8_t *)malloc(length);
+				if (*recovery) memcpy(*recovery, before, length);
+			}
+			InfoMessage("Could not restore the floppy track. Check the disk image.", 5000, "Disk write failed");
+		} else if (written == length && recovery) {
+			free(*recovery);
+			*recovery = nullptr;
+		} else if (written != length && !g_save_failed[disk]) {
+			InfoMessage("Could not write the floppy image. Check storage.", 5000, "Disk write failed");
+		}
+		g_save_failed[disk] = written != length;
+	};
 
 	if (g_wb_kind[disk] == 1) {
 		// 3.5": decode the track's ProDOS blocks, write that block range back.
 		static uint8_t po[A2_35_IMAGE_SIZE];
 		int base = 0, cnt = 0;
-		if (a2_woz35_decode_track(g_woz[disk], g_woz_sz[disk], t, po, &base, &cnt) > 0) {
-			if (FileSeek(f, g_wb_off[disk] + (int64_t)base * 512, SEEK_SET))
-				FileWriteAdv(f, po + (size_t)base * 512, (size_t)cnt * 512);
-		}
+		int got = a2_woz35_decode_track(g_woz[disk], g_woz_sz[disk], t, po, &base, &cnt);
+		if (decoded(got, cnt)) save((int64_t)base * 512, po + (size_t)base * 512, cnt * 512);
 	} else {
 		// 5.25": decode the DOS-order track and restore the detected source order.
 		static uint8_t dsk[A2_525_IMAGE_SIZE];
-		int got = a2_woz525_decode_track(g_woz[disk], g_woz_sz[disk], t, dsk);
+		auto decode = iigs ? a2_iigs_decode_525_for_write : a2_woz525_decode_track;
+		int got = decode(g_woz[disk], g_woz_sz[disk], t, dsk);
+		if (!decoded(got, A2_SECTORS_PER_TRACK)) return;
 		if (g_wb_nib[disk]) {
-			// re-nibblize the whole track and persist to disk
 			if (got == A2_SECTORS_PER_TRACK) {
 				static uint8_t nibtrk[A2_NIB_TRACK_SIZE];
-				a2_dsk_track_to_nib(nibtrk, dsk + (size_t)t * A2_TRACK_SIZE, t);
-				if (FileSeek(f, g_wb_off[disk] + (int64_t)t * A2_NIB_TRACK_SIZE, SEEK_SET))
-					FileWriteAdv(f, nibtrk, A2_NIB_TRACK_SIZE);
+				const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
+				if (!iigs) a2_dsk_track_to_nib(nibtrk, src, t);
+				save((int64_t)t * A2_NIB_TRACK_SIZE, nibtrk, A2_NIB_TRACK_SIZE, iigs ? src : nullptr);
 			}
-		} else if (got > 0) {
+		} else {
 			uint8_t out[A2_TRACK_SIZE];
 			const uint8_t *src = dsk + (size_t)t * A2_TRACK_SIZE;
 			if (g_wb_order[disk] == 1)
 				a2_dos_track_to_prodos(out, src);
 			else
 				memcpy(out, src, A2_TRACK_SIZE);
-			if (FileSeek(f, g_wb_off[disk] + (int64_t)t * A2_TRACK_SIZE, SEEK_SET))
-				FileWriteAdv(f, out, A2_TRACK_SIZE);
+			save((int64_t)t * A2_TRACK_SIZE, out, A2_TRACK_SIZE);
 		}
 	}
 }

@@ -2089,6 +2089,7 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 	int img_type = 0; // disk image type (for C128 core): bit 0=dual sided, 1=raw GCR supported, 2=raw MFM supported, 3=high density
 
 	sd_image_cangrow[index] = (pre != 0);
+	if (sd_image_service[index] == iigs_sd_service && is_iigs()) iigs_unmount(index);
 	sd_image_service[index] = nullptr;
 	st_fdd_unmount(index);
 	if (len)
@@ -2168,8 +2169,12 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 				{
 					int iigs_w = writable;
 					int r = iigs_mount(index, name, &sd_image[index], &iigs_w);
+					if (r == IIGS_PASSTHRU && !iigs_w) writable = 0;
 					if (r == IIGS_REJECT)
 					{
+						// Either IIgs drive in a pair can be the refused second writer.
+						if (is_iigs() && mgl_get()->state == 2)
+							mgl_get()->done = 1;
 						FileClose(&sd_image[index]);
 						ret = 0;
 					}
@@ -2290,7 +2295,11 @@ int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_
 	DisableIO();
 
 	// notify core of possible sd image change
-	spi_uio_cmd8(UIO_SET_SDSTAT, (1 << index) | (writable ? 0 : 0x80));
+	// IIgs uses bit 7 for read-only, and bits 8/9 for SmartPort 3/4.
+	if ((index == 7 || index == 8) && is_iigs())
+		spi_uio_cmd16(UIO_SET_SDSTAT, (1 << (index + 1)) | (writable ? 0 : 0x80));
+	else
+		spi_uio_cmd8(UIO_SET_SDSTAT, (1 << index) | (writable ? 0 : 0x80));
 	return ret ? 1 : 0;
 }
 
