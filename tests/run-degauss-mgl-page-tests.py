@@ -374,7 +374,7 @@ with tempfile.TemporaryDirectory(prefix='degauss-mgl-pages-') as tmp:
     subprocess.run([str(binary)], check=True)
 print('MGL page resolver: passed')
 
-# Repeated PC/AT and PC/XT resets must not retain the disk geometry probe.
+# Resets must track the mounted disk and clear presence when it disappears.
 x86 = (root / "support/x86/x86.cpp").read_text()
 lookup = x86.index("struct hddInfo* FindHDDInfoBySize")
 geometry = r"""
@@ -388,11 +388,24 @@ geometry = r"""
 static bool xt;
 static bool is_pcxt() {return xt;}
 static bool is_pcat286() {return !xt;}
-static const char *getFullPath(char *name) {return name;}
 static const char *cdrom_parse(int,char*) {return nullptr;}
-static int ide_image[4], sectors, heads;
-static int ide_img_mount(int*,const char*,int) {return 1;}
-static void ide_img_set(int,int*,int,int s=0,int h=0) {sectors=s;heads=h;}
+struct Image { uint64_t size; };
+static Image ide_image[4];
+static int sectors, heads;
+static bool present;
+static int ide_img_mount(Image *image,const char *path,int) {
+    FILE *f=fopen(path,"rb");
+    if(!f) { image->size=0; return 0; }
+    assert(!fseek(f,0,SEEK_END));
+    image->size=ftell(f);
+    fclose(f);
+    return 1;
+}
+static void ide_img_set(int,Image *image,int,int s=0,int h=0) {
+    present=image!=nullptr;
+    sectors=s;
+    heads=h;
+}
 """ + x86[x86.index("unsigned int hdd_table"):x86.index("typedef struct",x86.index("struct hddInfo hddInfos"))] + x86[lookup:x86.index("\n}",lookup)+2] + x86[x86.index("static void hdd_set("):x86.index("static uint8_t bin2bcd")] + """
 int main() {
     char name[]="disk.vhd";
@@ -405,11 +418,19 @@ int main() {
         for(int i=0;i<3;i++) {
             sectors=heads=0;
             hdd_set(0,name);
-            assert(sectors==17 && heads==4);
+            assert(present && sectors==17 && heads==4);
             int probe=open(name,O_RDONLY);
             assert(probe==fd);
             close(probe);
         }
+        assert(!unlink(name));
+        hdd_set(0,name);
+        assert(!present);
+        f=fopen(name,"wb");
+        assert(f && !ftruncate(fileno(f),257*512));
+        fclose(f);
+        hdd_set(0,name);
+        assert(present && sectors==63 && heads==16);
     }
 }
 """
